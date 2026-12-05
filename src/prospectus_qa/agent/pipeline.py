@@ -386,6 +386,8 @@ async def answer_question(
     verifier_reason = ""
     gate_outcome: GateOutcome | None = None
     draft: Draft | None = None
+    draft_notes: dict = {}
+    """What the pipeline changed about the draft, kept for the trace."""
     verification_log: list[dict] = []
     draft_stopped = False
 
@@ -411,6 +413,12 @@ async def answer_question(
         _book(usage, draft_result.usage.input_tokens, draft_result.usage.output_tokens)
         trace.log.extend(_message_events("answerer", draft_result.all_messages()))
         draft: Draft = draft_result.output
+
+        if draft.answer_type == "text" and draft.number is not None:
+            # The model filled in the number and its unit and still filed the
+            # draft under text: its own value says what kind of answer this is.
+            draft.answer_type = "number"
+            draft_notes["type_from_value"] = True
 
         if (
             draft.answer_type != "refusal"
@@ -455,7 +463,7 @@ async def answer_question(
         trace.draft = {"stopped": f"the answerer exceeded its {ANSWERER_STEP_LIMIT} requests"}
         return _stamp(_refusal(question_id, "作答阶段超出请求预算，未能完成回答。", route="doc"))
     answer = _finalize(question_id, draft, gate_outcome, verification_log, usage)
-    trace.draft = draft.model_dump() if draft else {}
+    trace.draft = (draft.model_dump() | draft_notes) if draft else {}
     return _stamp(answer)
 
 
@@ -559,10 +567,13 @@ def _short_span(span: str) -> str:
 def _entry_lines(entry: dict, previous_section: str | None) -> list[str]:
     """One packed entry as the answerer reads it.
 
-    Consecutive entries from the same place in the document say so with ``同上``
-    instead of repeating a heading chain that can run to a hundred characters.
+    Nothing follows the span on its line but a separator: an annotation written
+    right after it — ``309:7（第 309 页）`` — came back as part of the cited
+    span. The page is in the span already. Consecutive entries from the same
+    place in the document say so with ``同上`` instead of repeating a heading
+    chain that can run to a hundred characters.
     """
-    head = f"- span: {_short_span(entry['span'])}（第 {entry['page_no']} 页）"
+    head = f"- span: {_short_span(entry['span'])}"
     if entry.get("section"):
         head += "｜章节：同上" if entry["section"] == previous_section else f"｜所在章节：{entry['section']}"
     lines = [head + f"\n  页面原文（引用只能从这里逐字复制）：{entry['text']}"]
@@ -604,8 +615,11 @@ def _answerer_prompt(question: str, evidence: list[dict]) -> str:
     return (
         f"问题：{question}\n\n证据（每条以 span: 开头）：\n" + "\n".join(lines)
         + "\n\n请基于以上证据作答。要求：\n"
-        "1. answer 用中文直接回答所问，不要展开与问题无关的细节；数值题给出 number 与 unit"
-        "（单位仅限 元/万元/亿元/%/股，万股请换算为股）；问题若问多个数值，把最主要的写入 number/unit，其余写进 answer；"
+        "1. answer_type 的取法：答案是数值（包括要计算或换算的）就用 number，并把数值填进 number 与 unit"
+        "（单位仅限 元/万元/亿元/%/股，万股请换算为股）——即使题目问了两个数值、answer 里还写了说明，也用 number；"
+        "问题若问多个数值，把最主要的写入 number/unit，其余写进 answer；"
+        "答案是若干条目的枚举用 list；答案是一段说明而不是数值时才用 text；证据不支持作答时用 refusal。"
+        "answer 用中文直接回答所问，不要展开与问题无关的细节；"
         "财务数据若证据里同时有合并与母公司两种口径（看「所在章节」），在 answer 中分别写明两种口径的数值，以合并口径作为 number/unit；\n"
         "2. 列表题把每项放入 items，每项直接取证据中的原文条目（如章节标题），不改写、不补充描述；条目数由代码统计，不要为此调用 calc；\n"
         "3. 引用必须覆盖答案：answer 和 items 里出现的每个数字、每个事实，都要能在某条引用原文里找到。"

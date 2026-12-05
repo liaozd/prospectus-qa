@@ -526,7 +526,41 @@ def test_evidence_carries_the_headings_above_its_page(outline_kb) -> None:
     above = "（一）合并财务报表 › 合并利润表 › （二）母公司财务报表 › 资产负债表"
     assert deps.evidence[f"{DOCS}:3:0"].section == above
     prompt = _answerer_prompt("问题", _evidence_for(SpecialistReport(found=True, key_spans=[]), deps))
-    assert f"- span: 3:0（第 3 页）｜所在章节：{above}" in prompt  # page:block: one document is in play
+    assert f"- span: 3:0｜所在章节：{above}" in prompt  # page:block, and nothing after it but a separator
+
+
+def test_a_cited_span_survives_what_the_model_wrote_around_it(kb, registry) -> None:
+    # A fifth smoke run lost a correct draft to the span "309:7（第 309 页）":
+    # the model copied the annotation that followed the span on its line.
+    sentence = "募集资金投向超级结与屏蔽栅功率器件产品升级及产业化项目。"
+    for written in (f"2:2（第 {2} 页）", "span: 2:2", "[2:2]", "2:2｜所在章节：第九节 募集资金运用"):
+        roles = roles_of(
+            specialist_script(MATCHING[:2], True, [BODY_SPAN]),
+            [draft_spec(spans=[written], quotes={written: sentence})],
+            [{"supported": True, "reason": ""}],
+        )
+
+        answer = run(kb, registry, roles, "苏州东微半导体本次公开发行股数是多少？")
+
+        assert answer.answer_type == "number", written
+        assert answer.citations[0].pdf_page == 2 and answer.citations[0].quote == sentence
+
+
+def test_a_text_draft_that_carries_a_number_is_a_number_answer(kb, registry) -> None:
+    # The model filled in the value and still filed the draft under text. Its
+    # own structured value says what kind of answer this is.
+    roles = roles_of(
+        specialist_script(MATCHING[:2], True, [BODY_SPAN]),
+        [draft_spec(answer_text="答案是 16,844,092 股。", answer_type="text", number=16_844_092.0, unit="股")],
+        [{"supported": True, "reason": ""}],
+    )
+    trace = QuestionTrace(question_id="q1")
+
+    answer = run(kb, registry, roles, "苏州东微半导体本次公开发行股数是多少？", trace=trace)
+
+    assert answer.answer_type == "number"
+    assert answer.value.number == 16_844_092.0 and answer.value.unit == "股"
+    assert trace.draft["type_from_value"] is True
 
 
 def test_a_citation_may_name_its_span_by_page_and_block(kb, registry) -> None:

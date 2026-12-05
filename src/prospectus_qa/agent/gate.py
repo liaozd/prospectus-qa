@@ -85,15 +85,28 @@ def build_citation(kb: KnowledgeBase, entry: EvidenceEntry, claimed_quote: str |
     )
 
 
+SPAN_LABEL = "span:"
+SPAN_ENDS = "（(｜|，, \t\r\n"
+"""Where a cited span ends when a model wrote something after it: a parenthetical
+note, the next field of the line it copied from, a space."""
+
+
 def _resolve_span(span: str, evidence: dict[str, EvidenceEntry]) -> str | None:
     """The evidence key a cited span names, or None when it names none.
 
     The evidence pack shows spans shortened to ``page:block`` (one document is
     in play), so a citation is matched as given and then by its page and block.
-    Brackets or quotes a model copied around it are ignored: a span is
-    ``hex:int:int`` and never contains any.
+    What a model writes around an identifier is ignored: its ``span:`` label,
+    brackets or quotes, and anything from a parenthesis or separator on — a
+    span is ``int:int`` and never contains any of these.
     """
-    bare = span.strip().strip("[]()`<>\"'“”")
+    bare = span.strip()
+    if bare.lower().startswith(SPAN_LABEL):
+        bare = bare[len(SPAN_LABEL) :].strip()
+    bare = bare.strip("[]()`<>\"'“”")
+    ends = [position for mark in SPAN_ENDS if (position := bare.find(mark)) != -1]
+    if ends:
+        bare = bare[: min(ends)]
     if bare in evidence:
         return bare
     matches = [key for key in evidence if key.endswith(f":{bare}")]

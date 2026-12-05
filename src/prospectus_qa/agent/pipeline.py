@@ -8,6 +8,9 @@ from 未能确认. The answerer drafts against the recorded evidence, the citati
 gate rebuilds its citations from the knowledge base, and the verifier — which
 sees only the question, the draft and the quotes — can send it back once.
 Everything else is an 未能确认 refusal.
+
+Every prompt, tool call and tool return of every role is appended to the
+question's trace log, so a failure can be diagnosed from the log alone.
 """
 
 from __future__ import annotations
@@ -19,18 +22,36 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pydantic_ai import UsageLimitExceeded, UsageLimits
+from pydantic_ai.messages import (
+    ModelResponse,
+    SystemPromptPart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 
 from ..ingest import Registry
 from ..text import normalize_for_match
 from .gate import GateOutcome, apply_gate
 from .roles import Draft, Roles, SpecialistDeps, SpecialistReport, Verification
 from .routing import resolve_company
-from .schema import Answer, AnswerValue, Citation
+from .schema import Answer, AnswerValue, Citation, TokenUsage
 
 MIN_SEARCH_EFFORT = 3
 SPECIALIST_STEP_LIMIT = 10
+SPECIALIST_ATTEMPTS = 3
+SPECIALIST_BACKOFF_S = (15, 60)
+"""Long enough to outlast the endpoint's per-minute rate window, whose 400s the
+user observed as intermittent "bad parameter or other API misuse"."""
+PROMPT_LOG_LIMIT = 8000
+TOOL_LOG_LIMIT = 600
+TOOL_RETURN_LOG_LIMIT = 400
 NOT_DISCLOSED_HINTS = ("发行价格", "市盈率", "发行费用", "募集资金到位")
 """Information an 招股意向书 does not carry: it is fixed only at pricing time."""
+NOT_DISCLOSED_MARKERS = ("未在文中披露", "文中未披露", "未予披露", "没有披露", "未披露")
+"""An answer whose own text says the document does not carry the fact is a
+refusal, whatever answer_type the model picked for it."""
 
 
 @dataclass
@@ -46,6 +67,8 @@ class QuestionTrace:
     verification: list[dict] = field(default_factory=list)
     latency_ms: int = 0
     usage: dict = field(default_factory=dict)
+    log: list[dict] = field(default_factory=list)
+    """Every prompt, tool call, tool return and model text, per role, in order."""
     error: str = ""
 
     def save(self, directory: Path) -> Path:
@@ -88,6 +111,53 @@ def _not_disclosed_or_unconfirmed(question_id: str, question: str, doc_type: str
     )
 
 
+def _short(value: object, limit: int) -> str:
+    """A loggable string of any tool arguments or return value."""
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+    return text[:limit]
+
+
+def _message_events(role: str, messages) -> list[dict]:
+    """One log entry per prompt, tool call, tool return and model text of a role run."""
+    events: list[dict] = []
+    for message in messages:
+        if isinstance(message, ModelResponse):
+            for part in message.parts:
+                if isinstance(part, ToolCallPart):
+                    events.append(
+                        {"role": role, "event": "tool_call", "tool": part.tool_name, "args": _short(part.args, TOOL_LOG_LIMIT)}
+                    )
+                elif isinstance(part, TextPart):
+                    events.append({"role": role, "event": "text", "content": part.content[:200]})
+        else:
+            for part in message.parts:
+                if isinstance(part, (UserPromptPart, SystemPromptPart)):
+                    events.append({"role": role, "event": "prompt", "content": str(part.content)[:PROMPT_LOG_LIMIT]})
+                elif isinstance(part, ToolReturnPart):
+                    events.append(
+                        {
+                            "role": role,
+                            "event": "tool_return",
+                            "tool": part.tool_name,
+                            "content": _short(part.content, TOOL_RETURN_LOG_LIMIT),
+                        }
+                    )
+    return events
+
+
+def _tool_log_events(deps: SpecialistDeps) -> list[dict]:
+    """The tools the specialist used, when no message history survived to tell."""
+    return [
+        {
+            "role": "specialist",
+            "event": "tool_call",
+            "tool": item["tool"],
+            "args": _short({key: value for key, value in item.items() if key != "tool"}, TOOL_LOG_LIMIT),
+        }
+        for item in deps.log
+    ]
+
+
 async def answer_question(
     question_id: str,
     question: str,
@@ -101,20 +171,30 @@ async def answer_question(
     trace = trace or QuestionTrace(question_id=question_id)
     usage = {"input": 0, "output": 0}
 
+    def _stamp(answer: Answer) -> Answer:
+        """Every answer leaves with its real latency and token bill."""
+        answer.latency_ms = int((time.perf_counter() - started) * 1000)
+        answer.tokens = TokenUsage(input=usage["input"], output=usage["output"])
+        return answer
+
     decision = resolve_company(registry, question)
     trace.route = {"doc_id": decision.doc_id if decision else None, "issuer": decision.issuer_full if decision else None}
     if decision is None:
         trace.latency_ms = int((time.perf_counter() - started) * 1000)
         trace.usage = usage
-        return _refusal(question_id, "知识库中未收录该公司，无法回答。", route="none")
+        return _stamp(_refusal(question_id, "知识库中未收录该公司，无法回答。", route="none"))
 
     entry = registry.lookup(decision.doc_id)
     deps = SpecialistDeps(kb=kb, doc_id=decision.doc_id)
 
     specialist_error: Exception | None = None
-    for specialist_attempt in range(3):  # reads only; the backoff rides out endpoint cold starts
+    step_limit: UsageLimitExceeded | None = None
+    report: SpecialistReport | None = None
+    for specialist_attempt in range(SPECIALIST_ATTEMPTS):  # reads only; the backoff rides out the rate window
         if specialist_attempt:
-            await asyncio.sleep(5 * 4 ** (specialist_attempt - 1))  # 5s, then 20s
+            pause = SPECIALIST_BACKOFF_S[specialist_attempt - 1]
+            print(f"[{question_id}] specialist retry {specialist_attempt + 1}/{SPECIALIST_ATTEMPTS} in {pause}s", flush=True)
+            await asyncio.sleep(pause)
         deps = SpecialistDeps(kb=kb, doc_id=decision.doc_id)
         try:
             specialist_result = await roles.specialist.run(
@@ -125,15 +205,27 @@ async def answer_question(
             )
             usage["input"] += specialist_result.usage.input_tokens
             usage["output"] += specialist_result.usage.output_tokens
-            report: SpecialistReport = specialist_result.output
-            specialist_error = None
+            trace.log.extend(_message_events("specialist", specialist_result.all_messages()))
+            report = specialist_result.output
+            specialist_error = None  # a later attempt's success clears an earlier one's failure
+            break
+        except UsageLimitExceeded as exc:
+            # The step budget ran out mid-read; what the tools did read is still evidence.
+            step_limit = exc
+            trace.log.extend(_tool_log_events(deps))
             break
         except Exception as exc:  # noqa: BLE001 - retried with backoff, then refused
             specialist_error = exc
+            print(
+                f"[{question_id}] specialist attempt {specialist_attempt + 1}/{SPECIALIST_ATTEMPTS} failed: {str(exc)[:160]}",
+                flush=True,
+            )
 
     try:
         if specialist_error is not None:
             raise specialist_error
+        if report is None:  # the step limit stopped the loop: draft from what was read
+            raise step_limit or RuntimeError("the specialist produced no report")
         if report.found and not deps.log:
             # A model that concludes without a single tool call is answering from
             # imagination; say so and ask once more, with the tools mandatory.
@@ -146,6 +238,7 @@ async def answer_question(
             )
             usage["input"] += specialist_result.usage.input_tokens
             usage["output"] += specialist_result.usage.output_tokens
+            trace.log.extend(_message_events("specialist", specialist_result.all_messages()))
             report = specialist_result.output
             if not deps.log:
                 report = SpecialistReport(found=False, notes="specialist concluded without any tool call")
@@ -163,11 +256,13 @@ async def answer_question(
         trace.specialist = {"error": str(exc)[:200]}
         trace.latency_ms = int((time.perf_counter() - started) * 1000)
         trace.usage = usage
-        return _refusal(question_id, "检索阶段内部错误，未能完成回答。", route="doc")
+        return _stamp(_refusal(question_id, "检索阶段内部错误，未能完成回答。", route="doc"))
 
     searches = {item.get("query") for item in deps.log if item.get("tool") == "search_doc"}
     searches.discard(None)
-    trace.specialist = {"found": report.found, "notes": report.notes[:200], "searches": len(searches), "steps": len(deps.log)}
+    trace.specialist.update(
+        {"found": report.found, "notes": report.notes[:200], "searches": len(searches), "steps": len(deps.log)}
+    )
     trace.evidence_spans = sorted(deps.evidence)
 
     if not report.found:
@@ -182,7 +277,7 @@ async def answer_question(
             answer = _not_disclosed_or_unconfirmed(question_id, question, entry.doc_type if entry else "", report.notes, len(searches))
         trace.latency_ms = int((time.perf_counter() - started) * 1000)
         trace.usage = usage
-        return answer
+        return _stamp(answer)
 
     evidence_pack = _evidence_for(report, deps)
     prompt = _answerer_prompt(question, evidence_pack)
@@ -199,7 +294,21 @@ async def answer_question(
         )
         usage["input"] += draft_result.usage.input_tokens
         usage["output"] += draft_result.usage.output_tokens
+        trace.log.extend(_message_events("answerer", draft_result.all_messages()))
         draft: Draft = draft_result.output
+
+        if (
+            draft.answer_type != "refusal"
+            and not draft.number
+            and not draft.items
+            and any(marker in draft.answer for marker in NOT_DISCLOSED_MARKERS)
+        ):
+            # An answer whose own text says the fact is not in the document is
+            # a refusal, whatever type the model filed it under.
+            trace.draft = draft.model_dump() | {"coerced_to_refusal": "the draft itself says the fact is not disclosed"}
+            trace.latency_ms = int((time.perf_counter() - started) * 1000)
+            trace.usage = usage
+            return _stamp(_refusal(question_id, draft.answer, route="doc"))
 
         gate_outcome = apply_gate(kb, deps.evidence, draft.cited_spans)
         trace.gate = {
@@ -216,6 +325,7 @@ async def answer_question(
         )
         usage["input"] += verification.usage.input_tokens
         usage["output"] += verification.usage.output_tokens
+        trace.log.extend(_message_events("verifier", verification.all_messages()))
         verdict: Verification = verification.output
         verification_log.append({"supported": verdict.supported, "reason": verdict.reason[:200]})
         if verdict.supported:
@@ -227,7 +337,7 @@ async def answer_question(
     trace.draft = draft.model_dump() if draft else {}
     trace.latency_ms = int((time.perf_counter() - started) * 1000)
     trace.usage = usage
-    return answer
+    return _stamp(answer)
 
 
 def _finalize(
@@ -275,7 +385,10 @@ def _evidence_for(report: SpecialistReport, deps: SpecialistDeps) -> list[dict]:
     named = [deps.evidence[span] for span in report.key_spans if span in deps.evidence]
     rest = [entry for span, entry in deps.evidence.items() if span not in set(report.key_spans)]
     chosen = (named + rest)[:12]
-    return [entry.__dict__ | {"text": entry.text[:700]} for entry in chosen]
+    return [
+        entry.__dict__ | {"text": entry.text[:800], "rows": (entry.rows[:600] or None) if entry.rows else None}
+        for entry in chosen
+    ]
 
 
 def _specialist_prompt(question: str, issuer: str) -> str:
@@ -292,15 +405,23 @@ def _specialist_prompt(question: str, issuer: str) -> str:
 
 
 def _answerer_prompt(question: str, evidence: list[dict]) -> str:
-    lines = [f"- [{entry['span']}]（p{entry['page_no']}）{entry['text'][:400]}" for entry in evidence]
+    lines = []
+    for entry in evidence:
+        line = f"- [{entry['span']}]（p{entry['page_no']}）页面原文（引用只能逐字抄这一段）：{entry['text']}"
+        if entry.get("rows"):
+            line += f"\n  表格行（帮助理解数字，不得引用）：{entry['rows']}"
+        lines.append(line)
     return (
-        f"问题：{question}\n\n已核实的证据（span 可引用）：\n" + "\n".join(lines)
+        f"问题：{question}\n\n证据：\n" + "\n".join(lines)
         + "\n\n请基于以上证据作答。要求：\n"
-        "1. answer 用中文完整表述；数值题给出 number 与 unit（单位仅限 元/万元/亿元/%/股，万股请换算为股）；\n"
+        "1. answer 用中文完整表述；数值题给出 number 与 unit（单位仅限 元/万元/亿元/%/股，万股请换算为股）；"
+        "问题若问多个数值，把最主要的写入 number/unit，其余数值写进 answer；财务数据优先采用合并报表口径；\n"
         "2. 列表题把每项放入 items；\n"
-        "3. cited_spans 只能引用上面列出的 span；需要算术时调用 calc 工具，不要心算；\n"
-        "4. 若证据中确实没有所问信息，answer_type 用 refusal 并在 answer 中说明未披露；\n"
-        "5. 证据不足也要给出当前最优草稿，后续会有校验。\n"
+        "3. cited_spans 只能引用上面列出的 span，且每个 span 都必须给 quote：从该条目的「页面原文」中逐字复制"
+        "支撑答案的那句话或那一行（表格行照抄页面原文里的那一行，保留原有空格，不要改写，不要用逗号连接单元格）；\n"
+        "4. 需要算术时调用 calc 工具，不要心算；\n"
+        "5. 若证据中确实没有所问信息，answer_type 用 refusal 并在 answer 中说明未披露；\n"
+        "6. 证据不足也要给出当前最优草稿，后续会有校验。\n"
         "输出 JSON。"
     )
 
@@ -310,6 +431,7 @@ def _verifier_prompt(question: str, draft: Draft, citations: list[dict]) -> str:
     return (
         f"问题：{question}\n\n草稿：{draft.answer}\n\n引用原文：\n{quoted}\n\n"
         "仅依据以上信息判断草稿是否被引用原文支持、数值与单位是否一致。"
+        "草稿中的数值若能由引用原文中的数字直接推算（四则运算，或增长率=（本期-上期）/上期），且推算正确，视为支持。"
         "输出 JSON：supported（true/false）与 reason。不要使用其他知识。"
     )
 
@@ -324,7 +446,8 @@ async def answer_batch(
     """Answer a list of questions; one broken question never breaks the batch.
 
     Every question's outcome is printed as it completes, so a log alone shows
-    which questions succeeded, which refused and why.
+    which questions succeeded, which refused and why — with the specialist's
+    tool steps on the line below.
     """
     answers: list[Answer] = []
     for question_id, question in questions:
@@ -338,14 +461,27 @@ async def answer_batch(
         if traces_dir is not None:
             trace.save(Path(traces_dir))
         answers.append(answer)
-        print(
-            f"[{question_id}] {answer.answer_type}"
-            f" | citations={len(answer.citations)}"
-            f" | {answer.latency_ms} ms"
-            f" | tokens {answer.tokens.input}/{answer.tokens.output}"
-            + (f" | steps={trace.specialist.get('steps')}" if trace.specialist else "")
-            + (f" | searches={trace.specialist.get('searches')}" if trace.specialist else "")
-            + (f" | ERROR {trace.error}" if trace.error else f" | {answer.answer[:60]}"),
-            flush=True,
-        )
+        spec = trace.specialist or {}
+        summary = [
+            f"[{question_id}] {answer.answer_type}",
+            f"citations={len(answer.citations)}",
+            f"{answer.latency_ms} ms",
+            f"tokens {answer.tokens.input}/{answer.tokens.output}",
+        ]
+        if "error" in spec:
+            summary.append(f"specialist ERROR {spec['error']}")
+        else:
+            summary.append(f"steps={spec.get('steps')} searches={spec.get('searches')}")
+        summary.append(f"ERROR {trace.error}" if trace.error else answer.answer[:60])
+        print(" | ".join(summary), flush=True)
+        calls = [
+            event
+            for event in trace.log
+            if event.get("role") == "specialist"
+            and event.get("event") == "tool_call"
+            and event.get("tool") not in ("final_result",)
+        ]
+        if calls:
+            digest = "; ".join(f"{call['tool']}({_short(call['args'], 60)})" for call in calls)
+            print(f"    {digest[:300]}", flush=True)
     return answers

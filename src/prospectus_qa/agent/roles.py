@@ -63,6 +63,9 @@ class EvidenceEntry:
     kind: str
     page_no: int
     text: str
+    """The canonical page text of the block — the only text a citation may quote."""
+    rows: str | None = None
+    """Parsed table rows as the tool showed them; context for the answerer, never quotable."""
 
 
 @dataclass
@@ -75,17 +78,46 @@ class SpecialistDeps:
     log: list[dict] = field(default_factory=list)
 
     def record(self, entry: EvidenceEntry) -> None:
-        self.evidence.setdefault(entry.span, entry)
+        current = self.evidence.get(entry.span)
+        # A table entry carrying parsed rows is the richest form of the same
+        # span; anything else records only the first time it is read.
+        if current is None or (entry.rows and not current.rows):
+            self.evidence[entry.span] = entry
 
     def tool_hit(self, tool: str, **fields) -> None:
         self.log.append({"tool": tool, **fields})
+
+    def _block_entry(self, page_no: int, block_no: int) -> EvidenceEntry | None:
+        """The full canonical text of one block, or None when it carries none."""
+        row = self.kb.connection.execute(
+            "SELECT kind, text FROM blocks WHERE doc_id = ? AND page_no = ? AND block_no = ?",
+            (self.doc_id, page_no, block_no),
+        ).fetchone()
+        if row is None or not (row[1] or "").strip():
+            return None
+        return EvidenceEntry(span=f"{self.doc_id}:{page_no}:{block_no}", kind=row[0], page_no=page_no, text=row[1])
 
     def search_hits(self, query: str) -> dict:
         hits = search_doc(self.kb, self.doc_id, query)
         self.tool_hit("search_doc", query=query, hits=len(hits))
         for hit in hits:
-            self.record(EvidenceEntry(span=f"{hit.doc_id}:{hit.page_no}:{hit.block_no}", kind="text", page_no=hit.page_no, text=hit.text))
-        return {"hits": [{"span": h.span, "text": h.text} for h in hits]}
+            # The snippet is the model's reading budget; the evidence book records
+            # the whole block, so a citation and the answerer see the full text.
+            self.record(
+                self._block_entry(hit.page_no, hit.block_no)
+                or EvidenceEntry(
+                    span=f"{hit.doc_id}:{hit.page_no}:{hit.block_no}",
+                    kind="text",
+                    page_no=hit.page_no,
+                    text=hit.text,
+                )
+            )
+        return {
+            "hits": [
+                {"span": f"{hit.doc_id}:{hit.page_no}:{hit.block_no}", "text": hit.text}
+                for hit in hits
+            ]
+        }
 
     def read(self, page_no: int, start_block: int) -> dict:
         slice_ = read_page(self.kb, self.doc_id, page_no, start_block=start_block)
@@ -110,15 +142,25 @@ class SpecialistDeps:
     def table(self, table_no: int, keyword: str | None) -> dict:
         rows = read_table(self.kb, self.doc_id, table_no, keyword=keyword)
         self.tool_hit("read_table", table_no=table_no, keyword=keyword, rows=len(rows.rows))
+        row_text = "\n".join(",".join(row["cells"]) for row in rows.rows)[:800]
+        # The KB links a logical table to its head block only; the head span is
+        # what a citation of this table points at.
         head = self.kb.connection.execute(
-            "SELECT page_no, block_no FROM blocks WHERE doc_id = ? AND table_no = ? LIMIT 1",
+            "SELECT page_no, block_no, text FROM blocks WHERE doc_id = ? AND table_no = ? LIMIT 1",
             (self.doc_id, table_no),
         ).fetchone()
         head_span = None
         if head is not None:
             head_span = f"{self.doc_id}:{head[0]}:{head[1]}"
-            text = "\n".join(",".join(row["cells"]) for row in rows.rows)[:800]
-            self.record(EvidenceEntry(span=head_span, kind="table", page_no=head[0], text=text))
+            self.record(
+                EvidenceEntry(
+                    span=head_span,
+                    kind="table",
+                    page_no=head[0],
+                    text=head[2] or "",
+                    rows=row_text,
+                )
+            )
         return {
             "span_of_table_head": head_span,
             "pages": rows.pages,

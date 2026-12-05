@@ -19,9 +19,12 @@ from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.output import DEFAULT_OUTPUT_TOOL_NAME
 
 from prospectus_qa.agent import Roles
+from prospectus_qa.agent.gate import apply_gate
 from prospectus_qa.agent.pipeline import QuestionTrace, answer_batch, answer_question
 from prospectus_qa.agent.roles import (
+    CitedSpan,
     Draft,
+    EvidenceEntry,
     SpecialistDeps,
     SpecialistReport,
     Verification,
@@ -294,6 +297,75 @@ def test_two_unsupported_verifications_become_a_refusal(kb, registry) -> None:
     assert "两次校验" in answer.answer
 
 
+def test_a_transient_specialist_error_is_retried_after_backoff(kb, registry, monkeypatch) -> None:
+    calls = {"n": 0}
+
+    def model_fn(messages, agent_info=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("bad parameter or other API misuse")
+        if len(messages) == 1:
+            return _respond({"__tool__": ("search_doc_tool", {"query": "募集资金"})})
+        return _respond({"found": True, "notes": "要点", "key_spans": [BODY_SPAN]})
+
+    slept: list[float] = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr("prospectus_qa.agent.pipeline.asyncio.sleep", fake_sleep)
+    roles = Roles(
+        specialist=register_specialist_tools(
+            Agent(FunctionModel(model_fn), output_type=SpecialistReport, deps_type=SpecialistDeps, retries=1)
+        ),
+        answerer=scripted_other(Draft, [draft_spec()]),
+        verifier=scripted_other(Verification, [{"supported": True, "reason": ""}]),
+        settings=None,
+    )
+
+    answer = run(kb, registry, roles, "苏州东微半导体本次公开发行股数是多少？")
+
+    assert answer.answer_type == "number"  # the retry rode out the endpoint's rate limit
+    assert slept == [15]
+
+
+def test_the_step_limit_keeps_the_evidence_instead_of_refusing(kb, registry) -> None:
+    # More scripted searches than the specialist's request budget: the loop stops
+    # mid-read, and what the tools did read must still reach the answerer.
+    script = [{"__tool__": ("search_doc_tool", {"query": "募集资金"})} for _ in range(12)]
+    roles = roles_of(
+        script,
+        [draft_spec()],
+        [{"supported": True, "reason": ""}],
+    )
+    trace = QuestionTrace(question_id="q1")
+
+    answer = run(kb, registry, roles, "苏州东微半导体本次公开发行股数是多少？", trace=trace)
+
+    assert answer.answer_type == "number"
+    assert "step limit" in trace.specialist.get("stopped", "")
+
+
+def test_a_text_answer_that_says_not_disclosed_becomes_a_refusal(kb, registry) -> None:
+    roles = Roles(
+        specialist=scripted_specialist(specialist_script(MATCHING[:2], True, [BODY_SPAN])),
+        answerer=scripted_other(
+            Draft,
+            [draft_spec(answer_text="该金额未在文中披露，证据未给出数字。", answer_type="text", number=None, unit=None)],
+        ),
+        verifier=build_verifier(never_clients()),  # reached only if the coercion fails
+        settings=None,
+    )
+    trace = QuestionTrace(question_id="q1")
+
+    answer = run(kb, registry, roles, "苏州东微半导体本次公开发行股数是多少？", trace=trace)
+
+    assert answer.answer_type == "refusal"
+    assert "未在文中披露" in answer.answer
+    assert answer.citations == []
+    assert trace.draft.get("coerced_to_refusal")
+
+
 def test_a_batch_survives_a_broken_question_and_writes_traces(tmp_path: Path, kb, registry, monkeypatch) -> None:
     # The specialist's first call anywhere raises; the pipeline must answer that
     # question with a refusal and carry on with the scripted ones.
@@ -337,3 +409,53 @@ def test_route_decides_before_the_pipeline(kb, registry) -> None:
 
     assert resolve_company(registry, "苏州东微半导体本次公开发行股数是多少？") is not None
     assert resolve_company(registry, "湖南长远锂业股份有限公司本次发行股数是多少？") is None
+
+
+def test_search_evidence_records_the_whole_block_not_the_snippet(kb) -> None:
+    deps = SpecialistDeps(kb=kb, doc_id=DOCS)
+
+    result = deps.search_hits("募集资金")
+
+    span = result["hits"][0]["span"]
+    assert span.count(":") == 2  # doc:page:block — the form the prompts teach, not a tuple
+    stored = kb.connection.execute(
+        "SELECT kind, text FROM blocks WHERE doc_id = ? AND page_no = ? AND block_no = ?",
+        (DOCS, int(span.split(":")[1]), int(span.split(":")[2])),
+    ).fetchone()
+    # The snippet is the model's reading budget; the evidence book keeps what the
+    # KB can prove — the block's full canonical text, with the block's own kind.
+    assert deps.evidence[span].text == stored[1]
+    assert deps.evidence[span].kind == stored[0]
+
+
+def test_a_table_citation_without_a_quote_cites_the_whole_table_block(kb, registry) -> None:
+    # A table block's first line is its header; quoting only that supports nothing.
+    entry = EvidenceEntry(
+        span="d:2:1",
+        kind="table",
+        page_no=2,
+        text="项目 金额\r\n募集资金投向超级结与屏蔽栅功率器件产品升级及产业化项目。",
+        rows="募集资金,93,869.10",
+    )
+
+    outcome = apply_gate(kb, {"d:2:1": entry}, [CitedSpan(span="d:2:1", quote=None)])
+
+    assert len(outcome.citations) == 1
+    assert "募集资金投向超级结" in outcome.citations[0]["quote"]  # not the header line alone
+    assert is_verbatim(outcome.citations[0]["quote"], kb_page_text(kb, DOCS, 2))
+
+
+def test_table_evidence_carries_page_text_and_parsed_rows(kb) -> None:
+    deps = SpecialistDeps(kb=kb, doc_id=DOCS)
+
+    deps.table(1, keyword=None)  # the sample corpus's one cross-page logical table
+
+    head = deps.evidence["d:1:3"]
+    assert head.kind == "table"
+    assert head.text == "项目 金额"  # the canonical page text, the quotable part
+    assert "93,869.10" in head.rows  # the parsed rows the model actually saw
+    assert "10,000.00" in head.rows  # rows continued across the page boundary arrive too
+
+    deps.read(2, 0)  # re-reading a page must not overwrite the rows away
+    assert "93,869.10" in deps.evidence["d:1:3"].rows
+    assert deps.evidence["d:2:1"].text == "项目 金额"

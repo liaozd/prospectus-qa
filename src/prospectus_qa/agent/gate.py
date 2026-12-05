@@ -34,7 +34,13 @@ class GateOutcome:
         return not self.citations
 
 
-def _sentence_of(text: str, limit: int = 120) -> str:
+SENTENCE_LIMIT = 120
+TABLE_QUOTE_LIMIT = 1200
+"""A table citation quotes the whole block when the model did not: the first
+line of a table block is its header, which supports nothing."""
+
+
+def _sentence_of(text: str, limit: int = SENTENCE_LIMIT) -> str:
     """The first sentence of a block, or its leading characters."""
     head = text[:limit]
     for mark in ("。", "；", "！", "？", "\n"):
@@ -42,6 +48,13 @@ def _sentence_of(text: str, limit: int = 120) -> str:
         if cut > 0:
             return head[: cut + 1]
     return head
+
+
+def _fallback_quote(entry: EvidenceEntry) -> str:
+    """The quote copied for a span the model cited without volunteering one."""
+    if entry.kind == "table":
+        return entry.text[:TABLE_QUOTE_LIMIT]
+    return _sentence_of(entry.text)
 
 
 def build_citation(kb: KnowledgeBase, entry: EvidenceEntry, claimed_quote: str | None) -> tuple[dict | None, str]:
@@ -63,7 +76,7 @@ def build_citation(kb: KnowledgeBase, entry: EvidenceEntry, claimed_quote: str |
                 return None, f"dropped: quote not on the page and no similar fragment: {claimed_quote[:40]!r}"
             quote, action = replacement, "replaced by the page's own fragment"
     else:
-        quote, action = _sentence_of(entry.text), "copied from the stored block"
+        quote, action = _fallback_quote(entry), "copied from the stored block"
     if not is_verbatim(quote, page_text):
         return None, "dropped: copied quote fails the verbatim check"
     return (

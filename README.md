@@ -111,6 +111,35 @@ uv run python -m prospectus_qa ingest run --force
 
 审计报告字段：逐文档的 `doc_id`、`source_file`、`status`（ok/failed/skipped）、页数与块数等统计（`stats`）、块文本保真率（`fidelity_rate`）与未进文本层的块数（`blocks_without_characters`，扫描页的 OCR 文本不能作引用）、无主字符数（`unclaimed_chars`，表注等）；失败文档另有 `error`。`totals` 汇总 ok/failed/skipped，与入库清单的文档总数一致。
 
+## 问答
+
+输入是 JSONL 问题文件（每行一个 JSON 对象，含 `question_id` 与 `question`），输出按同样的顺序每行一个答案对象（含答案、类型、数值/条目、逐字引用、用时与 token 数）：
+
+```bash
+uv run python run.py --input questions.jsonl --output answers.jsonl
+```
+
+运行前须已完成入库（否则命令会提示先跑 `ingest run`），并已在 `.env` 中配好当前 profile 所需的凭据。问题中出现的公司先经注册表路由：未收录的公司直接以“未收录”拒答，不产生任何模型调用。
+
+### 日志
+
+每答完一题在标准输出打一行结论，下一行缩进列出专员实际调用的工具与参数：
+
+```
+[q3] number | citations=2 | 42811 ms | tokens 15749/3633 | steps=4 searches=3 | 拟投入募集资金合计 93,869.10 万元
+    search_doc({"query": "募集资金"}); read_table({"table_no": 340})
+```
+
+限流导致的端点错误会逐次打印（`specialist attempt 1/3 failed: …`、`specialist retry 2/3 in 15s`）——按量付费端点的“bad parameter or other API misuse” 400 实测为分钟级限流，管线对专员阶段做最多 3 次尝试、15s/60s 指数退避，问答全程串行，绝不并发调用。
+
+### 留痕
+
+每题的完整留痕写入 `artifacts/traces/<question_id>.json`，与答案文件一同保存。除路由、专员结论、证据 span、草稿、引用闸门与校验记录外，`log` 数组按时间顺序记录每次模型调用的完整提示词、每个工具调用的参数与返回摘要、以及每个角色的最终结构化输出——出问题看留痕即可定位，不需要重跑。
+
+### 拒答语义
+
+拒答是一等结果：未收录（路由失败）、未披露（招股意向书定价前不载的信息）、未能确认（检索充分但证据不足）、引用被全部剔除、校验两轮不通过，都会以 `refusal` 类型输出并说明原因，绝不编造。引用一律取自页面文本层并经逐字校验；作答文本自称“未披露”而类型不是拒答的草稿会被强制改为拒答。
+
 ## 配置
 
 应用配置在 `config/settings.yaml`。环境变量可以覆盖其中的值：前缀是 `PROSPECTUS_QA_`，用 `__` 表示嵌套，例如 `PROSPECTUS_QA_DATASET__DIR` 指定数据集目录，`PROSPECTUS_QA_CONFIG_DIR` 指定配置目录。

@@ -22,6 +22,15 @@ from prospectus_qa.agent import (
     read_questions,
     write_answers,
 )
+from prospectus_qa.agent.linking import (
+    DATASET_DB_RELATIVE,
+    ENTITY_LINKS_FILENAME,
+    build_ground_tables,
+    draft_links,
+    load_entity_links,
+    merge_link_draft,
+    save_entity_links,
+)
 from prospectus_qa.config import Settings, load_env_file, load_settings, resolve_config_dir
 from prospectus_qa.data.download import Downloader, DownloadError, HttpDownloader
 from prospectus_qa.data.ensure import DataError, EnsureReport, ensure_data
@@ -208,6 +217,24 @@ def build_management_parser() -> argparse.ArgumentParser:
     ingest_run.add_argument(
         "--force", action="store_true", help="rebuild the knowledge base from scratch instead of resuming"
     )
+
+    linking = commands.add_parser(
+        "linking",
+        help="entity links from issuer names to dataset stock codes, reviewable in the repo",
+    )
+    linking.add_argument("--config-dir", type=Path, help="directory holding settings.yaml (default: config)")
+    linking_commands = linking.add_subparsers(dest="linking_command", required=True)
+    linking_build = linking_commands.add_parser(
+        "build",
+        help="derive the name ground tables and draft issuer links from the dataset database",
+    )
+    linking_build.add_argument("--dataset-dir", type=Path, help="default: dataset.dir from settings")
+    linking_build.add_argument("--manifest", type=Path, help=f"default: <config-dir>/{MANIFEST_FILENAME}")
+    linking_build.add_argument("--registry", type=Path, help=f"default: <config-dir>/{REGISTRY_FILENAME}")
+    linking_build.add_argument("-o", "--output", type=Path, help=f"default: <config-dir>/{ENTITY_LINKS_FILENAME}")
+    linking_build.add_argument(
+        "--links-dir", type=Path, help="default: linking.ground_tables_dir from settings"
+    )
     return parser
 
 
@@ -233,6 +260,10 @@ def manage_main(argv: list[str] | None = None) -> int:
             settings = load_settings(config_dir)
             if args.ingest_command == "run":
                 return _ingest_run(args, config_dir, settings)
+        if args.command == "linking":
+            settings = load_settings(config_dir)
+            if args.linking_command == "build":
+                return _linking_build(args, config_dir, settings)
     except DATA_ERRORS as exc:
         return _fail(exc)
     return 0
@@ -343,6 +374,43 @@ def _ingest_run(args: argparse.Namespace, config_dir: Path, settings: Settings) 
         print(line)
     print(f"report: {args.report or settings.ingest.report_path}")
     return 0 if report.complete else 1
+
+
+def _linking_build(args: argparse.Namespace, config_dir: Path, settings: Settings) -> int:
+    """Derive ground tables and draft issuer links; reviewed links are kept.
+
+    The dataset must be present, so the ``db`` component is ensured first; the
+    database is only ever read (``mode=ro``).
+    """
+    ensure_from_settings(
+        settings, config_dir, ["db"], dataset_dir=args.dataset_dir, manifest_path=args.manifest
+    )
+    db_path = (args.dataset_dir or settings.dataset.dir) / DATASET_DB_RELATIVE
+    if not db_path.exists():
+        raise ManifestError(f"no dataset database at {db_path}")
+    registry_path = args.registry or config_dir / REGISTRY_FILENAME
+    registry = load_registry(registry_path) if Path(registry_path).exists() else Registry([])
+    links_dir = args.links_dir or settings.linking.ground_tables_dir
+    tables = build_ground_tables(db_path, links_dir)
+    draft, report = draft_links(registry, tables)
+    output = args.output or config_dir / ENTITY_LINKS_FILENAME
+    existing = load_entity_links(output).entries if output.exists() else []
+    merged = merge_link_draft(draft, existing)
+    save_entity_links(merged, output)
+    reviewed = sum(entry.reviewed for entry in merged)
+    print(
+        f"{len(registry.entries)} issuer(s) matched against {len(tables.stocks)} stock code(s): "
+        f"{len(report.resolved)} linked, {len(report.ambiguous)} ambiguous, {len(report.not_found)} not found"
+    )
+    for link in report.ambiguous:
+        options = ", ".join(f"{candidate.code} {candidate.name}" for candidate in link.candidates)
+        print(f"ambiguous: {link.doc_id} {link.issuer_full} -> {options}")
+    for link in report.not_found:
+        print(f"not found: {link.doc_id} {link.issuer_full} ({link.note})")
+    print(f"wrote {len(merged)} entries to {output} ({reviewed} reviewed); ground tables in {links_dir}")
+    if reviewed < len(merged):
+        print("the drafts are not reviewed yet: check config/entity_links.yaml by hand")
+    return 0
 
 
 def ensure_from_settings(

@@ -134,3 +134,35 @@ def test_qa_entry_stops_on_a_broken_dataset(mini_dataset, tmp_path, monkeypatch,
     assert "size_mismatch: [docs] pdf/a.PDF" in captured.err
     assert "not implemented yet" not in captured.err  # never ran on bad data
     assert fake.urls == []
+
+
+def test_linking_build_drafts_links_and_keeps_reviewed(mini_dataset, tmp_path, capsys):
+    from test_agent_linking import _write_dataset_db
+
+    from prospectus_qa.agent.linking import EntityLink, load_entity_links, save_entity_links
+    from prospectus_qa.ingest.registry import RegistryEntry, save_registry
+
+    root, _manifest, _files = mini_dataset
+    manifest_path = _write_manifest(mini_dataset, tmp_path)
+    (root / "dataset").mkdir(exist_ok=True)
+    _write_dataset_db(root / "dataset" / "博金杯比赛数据.db")
+    save_registry(
+        [RegistryEntry(doc_id="a", source_file="a.PDF", issuer_full="平安银行集团股份有限公司")],
+        tmp_path / "registry.yaml",
+    )
+    # A reviewer has already confirmed a link for a doc the registry no longer lists.
+    reviewed = EntityLink(doc_id="legacy", issuer_full="老公司股份有限公司", stock_code="000001",
+                          stock_name="老公司", reviewed=True)
+    save_entity_links([reviewed], tmp_path / "entity_links.yaml")
+
+    code = manage_main(["linking", "--config-dir", str(tmp_path), "build",
+                        "--dataset-dir", str(root), "--manifest", str(manifest_path),
+                        "--links-dir", str(tmp_path / "links")])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "1 issuer(s) matched against 3 stock code(s): 1 linked, 0 ambiguous, 0 not found" in out
+    assert "the drafts are not reviewed yet" in out
+    saved = load_entity_links(tmp_path / "entity_links.yaml")
+    assert [entry.doc_id for entry in saved.entries] == ["a", "legacy"]
+    assert saved.lookup("a").stock_code == "000001"
+    assert saved.lookup("legacy") == reviewed  # the reviewed link survived the redraft

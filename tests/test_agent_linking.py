@@ -12,10 +12,19 @@ import pytest
 from prospectus_qa.agent.linking import (
     FUNDS_FILENAME,
     STOCKS_FILENAME,
+    EntityLink,
+    GroundTables,
+    StockEntry,
     build_ground_tables,
     connect_dataset,
     derive_ground_tables,
+    draft_links,
+    issuer_core,
+    load_entity_links,
+    merge_link_draft,
+    save_entity_links,
 )
+from prospectus_qa.ingest.registry import Registry, RegistryEntry
 
 HOLDINGS_DDL = 'CREATE TABLE "基金股票持仓明细" ("股票代码" TEXT, "股票名称" TEXT, "市值" REAL)'
 FUND_DDL = 'CREATE TABLE "基金基本信息" ("基金代码" TEXT, "基金全称" TEXT, "基金简称" TEXT)'
@@ -161,3 +170,162 @@ class TestReadOnly:
                 connection.execute('INSERT INTO "基金基本信息" VALUES (?, ?, ?)', ("F999", "x", "y"))
         finally:
             connection.close()
+
+
+def _registry(*entries: dict) -> Registry:
+    return Registry(
+        [RegistryEntry(doc_id=item["doc_id"], source_file=f"{item['doc_id']}.PDF", **{k: v for k, v in item.items() if k != "doc_id"}) for item in entries]
+    )
+
+
+def _tables(*stocks: StockEntry) -> GroundTables:
+    return GroundTables(stocks=list(stocks), funds=[])
+
+
+WATSON = StockEntry(code="300142", canonical="沃森生物", names=[("沃森生物", 603)])
+GUOKE = StockEntry(code="300672", canonical="国科微", names=[("国科微", 75)])
+GUODIAN = StockEntry(code="600795", canonical="国电电力", names=[("国电电力", 289)])
+
+
+class TestIssuerCore:
+    def test_legal_suffixes_are_stripped(self) -> None:
+        assert issuer_core("云南沃森生物技术股份有限公司") == "云南沃森生物技术"
+        assert issuer_core("国电电力发展股份有限公司") == "国电电力发展"
+        assert issuer_core("某投资有限责任公司") == "某投资"
+        assert issuer_core("某集团有限公司") == "某"  # the whole 集团有限公司 ending goes
+        assert issuer_core("某投资有限公司") == "某投资有限公司"  # bare 有限公司 is not stripped
+        assert issuer_core("无名公司") == "无名公司"  # no suffix to strip
+
+
+class TestDraftLinks:
+    def test_containment_resolves_a_single_candidate(self) -> None:
+        registry = _registry({"doc_id": "a", "issuer_full": "云南沃森生物技术股份有限公司"})
+        draft, report = draft_links(registry, _tables(WATSON))
+        link = draft[0]
+        assert (link.stock_code, link.stock_name) == ("300142", "沃森生物")
+        assert "包含于" in link.basis
+        assert not link.candidates and not link.note
+        assert report.resolved == [link]
+
+    def test_exact_equality_beats_containment_in_wording(self) -> None:
+        registry = _registry({"doc_id": "a", "issuer_full": "国科微电子股份有限公司"})
+        draft, _report = draft_links(registry, _tables(GUOKE))
+        assert draft[0].stock_code == "300672"
+        # 国科微 ⊆ 国科微电子: containment, not equality
+        assert "包含于" in draft[0].basis
+
+    def test_exact_equality_is_detected(self) -> None:
+        registry = _registry({"doc_id": "a", "issuer_full": "国科微股份有限公司"})
+        draft, _report = draft_links(registry, _tables(GUOKE))
+        assert "完全相等" in draft[0].basis
+
+    def test_several_codes_stay_unresolved_with_candidates(self) -> None:
+        guodian_short = StockEntry(code="600996", canonical="国电", names=[("国电", 3)])
+        registry = _registry({"doc_id": "a", "issuer_full": "国电电力发展股份有限公司"})
+        draft, report = draft_links(registry, _tables(GUODIAN, guodian_short))
+        link = draft[0]
+        assert link.stock_code == ""
+        assert [(c.code, c.name) for c in link.candidates] == [("600795", "国电电力"), ("600996", "国电")]
+        assert report.ambiguous == [link]
+
+    def test_candidates_rank_exact_first_then_length_then_name(self) -> None:
+        long = StockEntry(code="1", canonical="很长的发行人名称", names=[("很长的发行人名称", 1)])
+        short = StockEntry(code="2", canonical="发行人", names=[("发行人", 5)])
+        registry = _registry({"doc_id": "a", "issuer_full": "很长的发行人名称股份有限公司"})
+        draft, _report = draft_links(registry, _tables(short, long))
+        assert [(c.code, c.name) for c in draft[0].candidates] == [
+            ("1", "很长的发行人名称"),  # exact equality outranks the shorter contained name
+            ("2", "发行人"),
+        ]
+
+    def test_one_code_matching_through_two_names_yields_one_candidate(self) -> None:
+        both = StockEntry(code="600795", canonical="国电电力", names=[("国电电力", 289), ("国电", 5)])
+        other = StockEntry(code="600996", canonical="电力发展", names=[("电力发展", 3)])
+        registry = _registry({"doc_id": "a", "issuer_full": "国电电力发展股份有限公司"})
+        draft, _report = draft_links(registry, _tables(both, other))
+        # 600795 matched via both 国电电力 and 国电 but lists once, under the longer
+        # name; names of equal length tie-break by name (国 before 电).
+        assert [(c.code, c.name) for c in draft[0].candidates] == [
+            ("600795", "国电电力"),
+            ("600996", "电力发展"),
+        ]
+
+    def test_no_match_is_reported_not_found(self) -> None:
+        registry = _registry({"doc_id": "a", "issuer_full": "苏州东微半导体股份有限公司"})
+        draft, report = draft_links(registry, _tables(WATSON))
+        assert draft[0].stock_code == ""
+        assert draft[0].note == "库内名称中无包含匹配"
+        assert report.not_found == [draft[0]]
+
+    def test_empty_issuer_name_is_reported(self) -> None:
+        registry = _registry({"doc_id": "a", "issuer_full": ""})
+        draft, report = draft_links(registry, _tables(WATSON))
+        assert "缺少发行人全称" in draft[0].note
+        assert report.not_found == [draft[0]]
+
+    def test_short_names_never_become_candidates(self) -> None:
+        tiny = StockEntry(code="9", canonical="电", names=[("电", 5)])
+        registry = _registry({"doc_id": "a", "issuer_full": "国电电力发展股份有限公司"})
+        draft, report = draft_links(registry, _tables(tiny))
+        assert draft[0].note == "库内名称中无包含匹配"
+        assert report.resolved == []
+
+
+class TestMergeLinkDraft:
+    def test_reviewed_entry_survives_a_redraft(self) -> None:
+        reviewed = EntityLink(
+            doc_id="a", issuer_full="甲乙股份有限公司", stock_code="000001",
+            stock_name="甲乙", basis="人工确认", reviewed=True,
+        )
+        fresh, _report = draft_links(
+            _registry({"doc_id": "a", "issuer_full": "甲乙股份有限公司"}),
+            _tables(StockEntry(code="000002", canonical="甲乙", names=[("甲乙", 1)])),
+        )
+        assert fresh[0].stock_code == "000002"  # the new draft points elsewhere…
+        merged = merge_link_draft(fresh, [reviewed])
+        assert merged == [reviewed]  # …but the reviewed link wins
+
+    def test_unreviewed_entries_are_replaced_by_the_new_draft(self) -> None:
+        old = EntityLink(doc_id="a", issuer_full="甲股份有限公司", stock_code="000001", stock_name="甲")
+        fresh, _report = draft_links(
+            _registry({"doc_id": "a", "issuer_full": "甲股份有限公司"}),
+            _tables(StockEntry(code="000002", canonical="乙", names=[("乙", 1)])),
+        )
+        assert merge_link_draft(fresh, [old]) == fresh
+
+    def test_new_drafts_are_appended_and_order_is_stable(self) -> None:
+        kept = EntityLink(doc_id="z", issuer_full="旧公司股份有限公司", reviewed=True)
+        fresh, _report = draft_links(
+            _registry({"doc_id": "a", "issuer_full": "甲股份有限公司"}),
+            _tables(WATSON),
+        )
+        merged = merge_link_draft(fresh, [kept])
+        assert [entry.doc_id for entry in merged] == ["a", "z"]
+
+
+class TestEntityLinksFile:
+    def test_round_trip_preserves_every_field(self, tmp_path: Path) -> None:
+        link = EntityLink(
+            doc_id="a", issuer_full="甲股份有限公司", stock_code="000001", stock_name="甲",
+            basis="库内「甲」包含于发行人核心「甲」",
+            candidates=[{"code": "000002", "name": "乙"}], note="多候选待人工裁定", reviewed=True,
+        )
+        path = tmp_path / "links" / "entity_links.yaml"
+        save_entity_links([link], path)
+        loaded = load_entity_links(path)
+        assert loaded.entries == [link]
+        assert loaded.lookup("a") == link
+
+    def test_missing_file_loads_as_empty(self, tmp_path: Path) -> None:
+        loaded = load_entity_links(tmp_path / "absent.yaml")
+        assert loaded.entries == []
+        assert loaded.lookup("a") is None
+
+    def test_save_sorts_by_doc_id(self, tmp_path: Path) -> None:
+        later = EntityLink(doc_id="b", issuer_full="乙股份有限公司")
+        earlier = EntityLink(doc_id="a", issuer_full="甲股份有限公司")
+        path = tmp_path / "links.yaml"
+        save_entity_links([later, earlier], path)
+        assert load_entity_links(path).by_doc_id["a"] is not None
+        text = path.read_text(encoding="utf-8")
+        assert text.index("doc_id: a") < text.index("doc_id: b")

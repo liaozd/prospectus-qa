@@ -48,6 +48,16 @@ class IngestSettings(BaseModel):
     report_path: Path = Path("artifacts/ingest-report.json")
 
 
+class LinkingSettings(BaseModel):
+    """Where the derived entity-linking ground tables land (gitignored artifacts).
+
+    The reviewed issuer links themselves live in the tracked
+    ``config/entity_links.yaml``; only the derived name index is an artifact.
+    """
+
+    ground_tables_dir: Path = Path("artifacts/links")
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="PROSPECTUS_QA_",
@@ -57,6 +67,7 @@ class Settings(BaseSettings):
 
     dataset: DatasetSettings = DatasetSettings()
     ingest: IngestSettings = IngestSettings()
+    linking: LinkingSettings = LinkingSettings()
 
     @classmethod
     def settings_customise_sources(

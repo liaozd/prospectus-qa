@@ -105,11 +105,14 @@ def test_qa_entry_secures_the_dataset_before_running(mini_dataset, tmp_path, mon
     fake = FakeDownloader(files, DEFAULT_DATASET_BASE_URL)
     monkeypatch.setattr(cli, "make_downloader", lambda: fake)
     _point_qa_entry_at(tmp_path, monkeypatch, root)
+    monkeypatch.setenv("PROSPECTUS_QA_INGEST__KB_PATH", str(tmp_path / "absent" / "kb.sqlite"))
 
     code = cli.main(["--input", "questions.jsonl", "--output", "answers.jsonl"])
-    assert code == 2  # the pipeline itself is not implemented yet
+    # The dataset was secured, then the run stopped: the mini dataset carries no
+    # knowledge base, and answering needs one built by `ingest run` first.
+    assert code == 1
     captured = capsys.readouterr()
-    assert "not implemented yet" in captured.err
+    assert "ingest run" in captured.err
 
     # Only the docs component was fetched; nothing else came along.
     fetched = sorted(unquote(url).removeprefix(DEFAULT_DATASET_BASE_URL + "/") for url in fake.urls)

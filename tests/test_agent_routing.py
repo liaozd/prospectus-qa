@@ -68,6 +68,26 @@ def test_two_issuers_named_equally_prominently_do_not_route() -> None:
     assert resolve_company(two, "甲乙科技股份有限公司和甲乙科技集团有限公司谁的研发投入更高？") is None
 
 
+def test_a_derived_short_name_routes_without_the_legal_suffix() -> None:
+    # The registry draft often has no short name at all; the question says
+    # 苏州东微半导体 while the registry only knows the full legal name.
+    no_short = registry_of(("f587", "苏州东微半导体股份有限公司", ""))
+
+    decision = resolve_company(no_short, "苏州东微半导体本次公开发行股数是多少？")
+
+    assert decision is not None
+    assert decision.doc_id == "f587"
+    assert decision.matched_name == "苏州东微半导体"
+
+
+def test_a_derived_name_that_is_too_generic_does_not_match() -> None:
+    # 国电电力发展股份有限公司 strips to 国电电力发展 — a question about 国电
+    # alone must not match it.
+    entry = registry_of(("gd", "国电电力发展股份有限公司", ""))
+
+    assert resolve_company(entry, "国电的控股股东是谁？") is None
+
+
 def test_matching_ignores_width_and_spacing() -> None:
     decision = resolve_company(REGISTRY, "青岛银行（ 601227 ）2018 年不良贷款率？")
 

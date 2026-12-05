@@ -161,7 +161,11 @@ class KnowledgeBase:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.connection = sqlite3.connect(self.path)
+        # pydantic-ai runs the sync tools in an executor thread while the
+        # pipeline created this connection on the caller's thread; access stays
+        # serialized (questions are answered one at a time), so the thread check
+        # is switched off rather than opening a connection per call.
+        self.connection = sqlite3.connect(self.path, check_same_thread=False)
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.executescript(SCHEMA)
 

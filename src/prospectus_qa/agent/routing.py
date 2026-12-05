@@ -26,12 +26,28 @@ class RouteDecision:
     """The registry name that occurred in the question (full or short)."""
 
 
+_SUFFIXES = ("股份有限公司", "有限责任公司", "集团有限公司")
+"""Stripped from the full name to form a derived short name (东微半导体 from
+苏州东微半导体股份有限公司), so a question that omits the legal suffix still
+routes. Derived names shorter than this are too generic to match on."""
+DERIVED_MIN_CHARS = 4
+
+
+def _name_candidates(entry: RegistryEntry) -> set[str]:
+    names = {normalize_for_match(entry.issuer_full), normalize_for_match(entry.issuer_short)} - {""}
+    for name in list(names):
+        for suffix in _SUFFIXES:
+            if name.endswith(suffix) and len(name) - len(suffix) >= DERIVED_MIN_CHARS:
+                names.add(name[: -len(suffix)])
+    return names
+
+
 def resolve_company(registry: Registry, question: str) -> RouteDecision | None:
     """The one issuer whose name the question names, or ``None``."""
     normalized = normalize_for_match(question)
     candidates: list[tuple[RegistryEntry, str, int]] = []
     for entry in registry.entries:
-        names = {normalize_for_match(entry.issuer_full), normalize_for_match(entry.issuer_short)} - {""}
+        names = _name_candidates(entry)
         best = max((len(name) for name in names if name in normalized), default=0)
         if best:
             winning = next(name for name in names if len(name) == best and name in normalized)

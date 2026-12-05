@@ -1,8 +1,20 @@
-"""The QA agent layer: tools, the deterministic calculator and the orchestration."""
+"""The QA agent layer: routing, tools, the calculator, roles and the pipeline."""
 
 from __future__ import annotations
 
 from .calc import CalcError, CalcResult, calc
+from .pipeline import QuestionTrace, answer_batch, answer_question
+from .roles import (
+    Draft,
+    Roles,
+    SpecialistDeps,
+    SpecialistReport,
+    Verification,
+    build_answerer,
+    build_roles,
+    build_specialist,
+    build_verifier,
+)
 from .routing import RouteDecision, resolve_company
 from .schema import (
     Answer,
@@ -39,10 +51,22 @@ __all__ = [
     "CalcError",
     "CalcResult",
     "Citation",
+    "Draft",
     "PageSlice",
+    "QuestionTrace",
+    "Roles",
     "RouteDecision",
+    "SpecialistDeps",
+    "SpecialistReport",
     "TableRowset",
     "TokenUsage",
+    "Verification",
+    "answer_batch",
+    "answer_question",
+    "build_answerer",
+    "build_roles",
+    "build_specialist",
+    "build_verifier",
     "calc",
     "check_discipline",
     "find_sections",

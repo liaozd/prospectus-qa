@@ -45,4 +45,5 @@ def search_document(
     return [
         SearchHit(doc_id=row[0], page_no=row[1], block_no=row[2], text=row[3][:MAX_SNIPPET_CHARS])
         for row in hits
+        if row[3]  # defensive: a torn database copy can carry null-text rows
     ]

@@ -10,9 +10,18 @@ Management commands run as ``python -m prospectus_qa <command>``.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
 from pathlib import Path
 
+from prospectus_qa.agent import (
+    AnswerError,
+    answer_batch,
+    build_roles,
+    check_discipline,
+    read_questions,
+    write_answers,
+)
 from prospectus_qa.config import Settings, load_env_file, load_settings, resolve_config_dir
 from prospectus_qa.data.download import Downloader, DownloadError, HttpDownloader
 from prospectus_qa.data.ensure import DataError, EnsureReport, ensure_data
@@ -28,11 +37,15 @@ from prospectus_qa.ingest.pipeline import run_ingestion
 from prospectus_qa.ingest.registry import (
     COVER_PAGES,
     REGISTRY_FILENAME,
+    Registry,
     draft_from_dataset,
     load_registry,
     merge_draft,
     save_registry,
 )
+from prospectus_qa.llm.client import ModelClients
+from prospectus_qa.llm.config import MODELS_FILENAME, ModelConfigError, ModelsConfig
+from prospectus_qa.storage import KnowledgeBase
 
 # Everything a command reports as one readable error line instead of a traceback.
 DATA_ERRORS = (ManifestError, DataError, DownloadError)
@@ -71,18 +84,44 @@ QA_COMPONENTS = ["docs"]
 
 def main(argv: list[str] | None = None) -> int:
     """Run the QA pipeline. Entry point for ``run.py`` and the ``prospectus-qa`` script."""
-    build_parser().parse_args(argv)
+    args = build_parser().parse_args(argv)
     load_env_file()
     config_dir = resolve_config_dir()
+    settings = load_settings(config_dir)
+    kb_path = Path(args.kb) if hasattr(args, "kb") and args.kb else settings.ingest.kb_path
     try:
-        ensure_from_settings(load_settings(config_dir), config_dir, QA_COMPONENTS)
+        ensure_from_settings(settings, config_dir, QA_COMPONENTS)
+        if not kb_path.exists():
+            raise DataError(f"no knowledge base at {kb_path}; run `python -m prospectus_qa ingest run` first")
+        models = ModelsConfig.load(config_dir / MODELS_FILENAME)
+        profile = models.profile(args.profile)
+        registry = Registry([])
+        registry_path = config_dir / REGISTRY_FILENAME
+        if registry_path.exists():
+            registry = load_registry(registry_path)
+        clients = ModelClients(profile, models.decode)
+        roles = build_roles(clients)
+        questions = read_questions(Path(args.input))
+        traces = settings.ingest.report_path.parent / "traces"
+        with KnowledgeBase(kb_path) as kb:
+            answers = asyncio.run(
+                answer_batch(kb, registry, roles, questions, traces_dir=traces)
+            )
+        for answer in answers:
+            try:
+                check_discipline(answer)
+            except AnswerError as exc:
+                answer.answer_type = "refusal"
+                answer.answer = f"回答未通过输出纪律检查（{exc}），为避免误导拒绝作答。"
+                answer.citations = []
+        write_answers(Path(args.output), answers)
+        refused = sum(a.answer_type == "refusal" for a in answers)
+        print(f"answered {len(answers)} question(s) ({refused} refusals); traces: {traces}")
+        return 0
     except DATA_ERRORS as exc:
         return _fail(exc)
-    print(
-        "The QA pipeline is not implemented yet (see openspec/changes/p0-traceable-qa/tasks.md).",
-        file=sys.stderr,
-    )
-    return 2
+    except ModelConfigError as exc:
+        return _fail(exc)
 
 
 def _fail(exc: Exception) -> int:

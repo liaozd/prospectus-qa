@@ -62,13 +62,37 @@ class AnswerError(ValueError):
 
 
 def check_discipline(answer: Answer) -> None:
-    """Raise ``AnswerError`` when an answer breaks the per-type discipline."""
+    """Raise ``AnswerError`` when an answer breaks the per-type and per-route discipline.
+
+    The routing dimension (P1): a sql answer's provenance is its query, not a
+    document citation; a hybrid answer must carry both; doc and none answers
+    must not carry sql at all. A refusal on the sql or hybrid route may keep
+    its ``sql`` field — the query that proved the emptiness is exactly what a
+    refusal should be able to show.
+    """
     if answer.answer_type == "number" and answer.value.number is None:
         raise AnswerError("a number answer must carry value.number")
     if answer.answer_type == "list" and not answer.items:
         raise AnswerError("a list answer must carry items")
     if answer.answer_type == "refusal" and answer.value.number is not None:
         raise AnswerError("a refusal must not carry a number")
+    route = answer.route
+    if route == "sql":
+        if answer.answer_type != "refusal" and not answer.sql:
+            raise AnswerError("a sql answer must carry its query in sql")
+        if answer.citations:
+            raise AnswerError("a sql answer must not carry document citations")
+        return
+    if route == "hybrid":
+        if answer.answer_type != "refusal" and not answer.sql:
+            raise AnswerError("a hybrid answer must carry its query in sql")
+        if answer.answer_type != "refusal" and not answer.citations:
+            raise AnswerError("a hybrid answer must cite at least one span")
+        return
+    if route == "doc" and answer.sql is not None:
+        raise AnswerError("a doc answer must not carry sql")
+    if route == "none" and answer.sql is not None:
+        raise AnswerError("a none-route answer must not carry sql")
     if answer.answer_type != "refusal" and not answer.citations:
         raise AnswerError(f"a {answer.answer_type} answer must cite at least one span")
 

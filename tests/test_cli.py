@@ -114,11 +114,21 @@ def test_qa_entry_secures_the_dataset_before_running(mini_dataset, tmp_path, mon
     captured = capsys.readouterr()
     assert "ingest run" in captured.err
 
-    # Only the docs component was fetched; nothing else came along.
+    # The docs and db components were fetched (routing is on by default and
+    # reads the dataset database read-only); the questions component was not.
+    fetched = sorted(unquote(url).removeprefix(DEFAULT_DATASET_BASE_URL + "/") for url in fake.urls)
+    assert fetched == sorted(p for p in files if p.startswith(("pdf/", "pdf_txt_file/", "dataset/")))
+    assert not (root / "question.json").exists()
+
+    # doc_only routing goes back to fetching the docs component alone
+    shutil.rmtree(root)
+    fake = FakeDownloader(files, DEFAULT_DATASET_BASE_URL)
+    monkeypatch.setattr(cli, "make_downloader", lambda: fake)
+    _point_qa_entry_at(tmp_path, monkeypatch, root)
+    monkeypatch.setenv("PROSPECTUS_QA_INGEST__KB_PATH", str(tmp_path / "absent" / "kb.sqlite"))
+    assert cli.main(["--input", "questions.jsonl", "--output", "answers.jsonl", "--routing", "doc_only"]) == 1
     fetched = sorted(unquote(url).removeprefix(DEFAULT_DATASET_BASE_URL + "/") for url in fake.urls)
     assert fetched == sorted(p for p in files if p.startswith(("pdf/", "pdf_txt_file/")))
-    assert not (root / "question.json").exists()
-    assert not (root / "dataset").exists()
 
 
 def test_qa_entry_stops_on_a_broken_dataset(mini_dataset, tmp_path, monkeypatch, capsys):

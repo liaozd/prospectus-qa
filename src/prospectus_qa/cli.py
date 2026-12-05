@@ -83,11 +83,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         help="override the active model profile in config/models.yaml",
     )
+    parser.add_argument(
+        "--routing",
+        choices=("auto", "doc_only"),
+        default="auto",
+        help="auto routes between prospectus and database; doc_only restores P0's document-only behavior",
+    )
     return parser
 
 
 # The QA pipeline answers from the knowledge base, which is built from the PDFs,
-# so it needs only this component of the dataset.
+# so it needs only this component of the dataset. With routing enabled it also
+# reads the dataset database (read-only) for the sql and hybrid routes.
 QA_COMPONENTS = ["docs"]
 
 
@@ -99,7 +106,10 @@ def main(argv: list[str] | None = None) -> int:
     settings = load_settings(config_dir)
     kb_path = Path(args.kb) if hasattr(args, "kb") and args.kb else settings.ingest.kb_path
     try:
-        ensure_from_settings(settings, config_dir, QA_COMPONENTS)
+        components = list(QA_COMPONENTS)
+        if args.routing == "auto":
+            components.append("db")
+        ensure_from_settings(settings, config_dir, components)
         if not kb_path.exists():
             raise DataError(f"no knowledge base at {kb_path}; run `python -m prospectus_qa ingest run` first")
         models = ModelsConfig.load(config_dir / MODELS_FILENAME)
@@ -109,12 +119,15 @@ def main(argv: list[str] | None = None) -> int:
         if registry_path.exists():
             registry = load_registry(registry_path)
         clients = ModelClients(profile, models.decode)
-        roles = build_roles(clients)
+        roles = build_roles(clients, routing=args.routing)
         questions = read_questions(Path(args.input))
         traces = settings.ingest.report_path.parent / "traces"
+        dataset_db = settings.dataset.dir / DATASET_DB_RELATIVE
+        links_path = config_dir / ENTITY_LINKS_FILENAME
+        links = load_entity_links(links_path) if links_path.exists() else None
         with KnowledgeBase(kb_path) as kb:
             answers = asyncio.run(
-                answer_batch(kb, registry, roles, questions, traces_dir=traces)
+                answer_batch(kb, registry, roles, questions, traces_dir=traces, dataset_db=dataset_db, links=links)
             )
         for answer in answers:
             try:

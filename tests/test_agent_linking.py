@@ -10,9 +10,15 @@ from pathlib import Path
 import pytest
 
 from prospectus_qa.agent.linking import (
+    CONTAINMENT_BASIS,
+    EXACT_BASIS,
     FUNDS_FILENAME,
+    REVIEWED_BASIS,
     STOCKS_FILENAME,
     EntityLink,
+    EntityLinks,
+    EntityResolver,
+    FundEntry,
     GroundTables,
     StockEntry,
     build_ground_tables,
@@ -21,6 +27,7 @@ from prospectus_qa.agent.linking import (
     draft_links,
     issuer_core,
     load_entity_links,
+    load_ground_tables,
     merge_link_draft,
     save_entity_links,
 )
@@ -166,7 +173,7 @@ class TestReadOnly:
     def test_writes_are_rejected(self, dataset_db: Path) -> None:
         connection = connect_dataset(dataset_db)
         try:
-            with pytest.raises(sqlite3.OperationalError):
+            with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
                 connection.execute('INSERT INTO "基金基本信息" VALUES (?, ?, ?)', ("F999", "x", "y"))
         finally:
             connection.close()
@@ -329,3 +336,124 @@ class TestEntityLinksFile:
         assert load_entity_links(path).by_doc_id["a"] is not None
         text = path.read_text(encoding="utf-8")
         assert text.index("doc_id: a") < text.index("doc_id: b")
+
+
+BINHAI = StockEntry(code="002244", canonical="滨江集团", names=[("滨江集团", 5)])
+
+
+class TestRuntimeResolution:
+    def test_unique_containment_hit_resolves(self) -> None:
+        resolver = EntityResolver(_tables(WATSON))
+        result = resolver.resolve("沃森生物2021年6月1日的收盘价是多少", Registry([]))
+        assert [(e.kind, e.code, e.basis) for e in result.entities] == [
+            ("stock", "300142", CONTAINMENT_BASIS)
+        ]
+        assert result.ambiguous_names == []
+
+    def test_exact_hit_of_the_whole_question_has_no_length_floor(self) -> None:
+        resolver = EntityResolver(_tables(GUOKE))
+        result = resolver.resolve("国科微", Registry([]))
+        assert [(e.kind, e.code, e.basis) for e in result.entities] == [
+            ("stock", "300672", EXACT_BASIS)
+        ]
+
+    def test_short_name_cannot_hit_by_containment(self) -> None:
+        resolver = EntityResolver(_tables(GUOKE))  # 国科微 is three characters
+        result = resolver.resolve("国科微2021年6月1日的收盘价", Registry([]))
+        assert result.entities == []
+
+    def test_ambiguous_name_resolves_to_nothing(self) -> None:
+        a = StockEntry(code="600996", canonical="国电", names=[("国电", 3)])
+        b = StockEntry(code="000001", canonical="国电", names=[("国电", 1)])
+        resolver = EntityResolver(_tables(a, b))
+        result = resolver.resolve("国电", Registry([]))
+        assert result.entities == []
+        assert result.ambiguous_names == ["国电"]
+
+    def test_no_hit_at_all(self) -> None:
+        resolver = EntityResolver(_tables(WATSON))
+        result = resolver.resolve("请告诉我今天天气怎么样", Registry([]))
+        assert result.entities == []
+        assert result.ambiguous_names == []
+
+    def test_reviewed_link_wins_over_the_ground_table_hit(self) -> None:
+        links = EntityLinks(
+            [EntityLink(doc_id="doc1", issuer_full="云南沃森生物技术股份有限公司", stock_code="300142", reviewed=True)]
+        )
+        resolver = EntityResolver(_tables(WATSON), links)
+        registry = _registry({"doc_id": "doc1", "issuer_full": "云南沃森生物技术股份有限公司"})
+        result = resolver.resolve("云南沃森生物技术股份有限公司的股价表现", registry)
+        assert [(e.code, e.basis) for e in result.entities] == [("300142", REVIEWED_BASIS)]
+
+    def test_unreviewed_link_does_not_resolve(self) -> None:
+        links = EntityLinks(
+            [EntityLink(doc_id="doc1", issuer_full="云南沃森生物技术股份有限公司", stock_code="300142", reviewed=False)]
+        )
+        resolver = EntityResolver(_tables(WATSON), links)
+        registry = _registry({"doc_id": "doc1", "issuer_full": "云南沃森生物技术股份有限公司"})
+        result = resolver.resolve("云南沃森生物技术股份有限公司的股价表现", registry)
+        # the ground table still hits through the four-character name
+        assert [(e.code, e.basis) for e in result.entities] == [("300142", CONTAINMENT_BASIS)]
+
+    def test_reviewed_link_needs_the_question_to_name_the_issuer(self) -> None:
+        links = EntityLinks(
+            [EntityLink(doc_id="doc1", issuer_full="云南沃森生物技术股份有限公司", stock_code="300142", reviewed=True)]
+        )
+        resolver = EntityResolver(_tables(WATSON), links)
+        registry = _registry({"doc_id": "doc1", "issuer_full": "云南沃森生物技术股份有限公司"})
+        # the registry names never occur in the question, so the reviewed leg is out
+        result = resolver.resolve("沃森生物的股价表现", registry)
+        assert [(e.code, e.basis) for e in result.entities] == [("300142", CONTAINMENT_BASIS)]
+
+    def test_bare_code_resolves_when_known(self) -> None:
+        resolver = EntityResolver(_tables(BINHAI))
+        result = resolver.resolve("股票002244在20191220日期中的收盘价是多少", Registry([]))
+        assert [(e.kind, e.code, e.basis) for e in result.entities] == [
+            ("stock", "002244", "问题中的裸代码")
+        ]
+
+    def test_unknown_digit_runs_are_ignored(self) -> None:
+        resolver = EntityResolver(_tables(BINHAI))
+        result = resolver.resolve("股票999999在20210101的收盘价", Registry([]))
+        assert result.entities == []
+
+    def test_two_equally_prominent_issuers_yield_no_reviewed_entity(self) -> None:
+        links = EntityLinks(
+            [
+                EntityLink(doc_id="doc1", issuer_full="甲乙丙丁股份有限公司", stock_code="000001", reviewed=True),
+                EntityLink(doc_id="doc2", issuer_full="甲乙戊己股份有限公司", stock_code="000002", reviewed=True),
+            ]
+        )
+        registry = _registry(
+            {"doc_id": "doc1", "issuer_full": "甲乙丙丁股份有限公司"},
+            {"doc_id": "doc2", "issuer_full": "甲乙戊己股份有限公司"},
+        )
+        resolver = EntityResolver(_tables(), links)
+        result = resolver.resolve("甲乙丙丁和甲乙戊己两家公司的对比", registry)
+        assert result.entities == []
+
+    def test_one_code_hit_through_two_names_lists_once(self) -> None:
+        watson_b = StockEntry(code="300142", canonical="沃森生物", names=[("沃森生物", 603), ("沃森生物B", 1)])
+        resolver = EntityResolver(_tables(watson_b))
+        result = resolver.resolve("沃森生物和沃森生物B的区别", Registry([]))
+        assert [e.matched_name for e in result.entities] == ["沃森生物B"]  # the longer name is the better evidence
+
+    def test_fund_names_resolve_to_fund_codes(self) -> None:
+        fund = FundEntry(code="F001", full="第一基金管理公司第一基金", short="第一基金A")
+        resolver = EntityResolver(GroundTables(stocks=[], funds=[fund]))
+        result = resolver.resolve("第一基金A在20210419的资产净值是多少", Registry([]))
+        assert [(e.kind, e.code, e.basis) for e in result.entities] == [
+            ("fund", "F001", CONTAINMENT_BASIS)
+        ]
+
+    def test_entities_are_sorted_by_kind_then_code(self) -> None:
+        resolver = EntityResolver(_tables(GUODIAN, BINHAI))
+        result = resolver.resolve("滨江集团和国电电力2021年的表现", Registry([]))
+        assert [e.code for e in result.entities] == ["002244", "600795"]
+
+
+class TestGroundTableLoading:
+    def test_round_trip_matches_derivation(self, dataset_db: Path, tmp_path: Path) -> None:
+        output_dir = tmp_path / "links"
+        build_ground_tables(dataset_db, output_dir)
+        assert load_ground_tables(output_dir) == derive_ground_tables(dataset_db)

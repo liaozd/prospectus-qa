@@ -38,9 +38,12 @@ from pydantic_ai.usage import RunUsage
 from ..ingest import Registry
 from ..text import normalize_for_match
 from .gate import GateOutcome, apply_gate
+from .linking import EntityLinks, EntityResolver, derive_ground_tables
 from .roles import Draft, EvidenceEntry, Roles, SpecialistDeps, SpecialistReport, Verification
+from .router import RouterDecision, RouteVerdict, decide_route, router_prompt
 from .routing import resolve_company
 from .schema import Answer, AnswerValue, Citation, TokenUsage
+from .sql import QUERY_FACTS, SCHEMA_DIGEST, SqlDeps, SqlSpecialistReport
 
 MIN_SEARCH_EFFORT = 3
 SPECIALIST_STEP_LIMIT = 10
@@ -154,6 +157,8 @@ class QuestionTrace:
     question_id: str
     route: dict = field(default_factory=dict)
     specialist: dict = field(default_factory=dict)
+    sql: dict = field(default_factory=dict)
+    """The database leg (P1): the specialist's steps, the final query, emptiness."""
     evidence_spans: list[str] = field(default_factory=list)
     draft: dict = field(default_factory=dict)
     gate: dict = field(default_factory=dict)
@@ -176,13 +181,14 @@ class QuestionTrace:
         return {key: value for key, value in self.__dict__.items() if value != {} or key == "usage"}
 
 
-def _refusal(question_id: str, text: str, route: str = "none", reason_tag: str = "") -> Answer:
+def _refusal(question_id: str, text: str, route: str = "none", sql: str | None = None) -> Answer:
     return Answer(
         question_id=question_id,
         answer=text,
         answer_type="refusal",
         value=AnswerValue(),
         citations=[],
+        sql=sql,
         route=route,
         confidence=0.0,
     )
@@ -278,8 +284,17 @@ async def answer_question(
     registry: Registry,
     roles: Roles,
     trace: QuestionTrace | None = None,
+    *,
+    resolver: EntityResolver | None = None,
+    dataset_db=None,
 ) -> Answer:
-    """Answer one question, refusing whenever the discipline requires it."""
+    """Answer one question, refusing whenever the discipline requires it.
+
+    With a resolver and the dataset database in hand, the P1 router decides the
+    source first (deterministic gates, then one routing-model call); without
+    them the pipeline runs exactly as P0 did — resolve the company, or refuse
+    before any model call.
+    """
     started = time.perf_counter()
     trace = trace or QuestionTrace(question_id=question_id)
     usage = {"input": 0, "output": 0}
@@ -290,16 +305,68 @@ async def answer_question(
         answer.tokens = TokenUsage(input=usage["input"], output=usage["output"])
         return answer
 
-    decision = resolve_company(registry, question)
-    trace.route = {"doc_id": decision.doc_id if decision else None, "issuer": decision.issuer_full if decision else None}
-    if decision is None:
+    def _close() -> None:
         trace.latency_ms = int((time.perf_counter() - started) * 1000)
         trace.usage = usage
-        return _stamp(_refusal(question_id, "知识库中未收录该公司，无法回答。", route="none"))
+
+    model_settings = roles.settings.get("model_settings") if roles.settings else None
+
+    # ---- routing ----
+    hybrid = False
+    if resolver is not None and dataset_db is not None and roles.routing != "doc_only":
+        router_decision = decide_route(question, registry, resolver)
+        trace.route = _route_trace(router_decision, None)
+        if router_decision.route == "none":
+            _close()
+            return _stamp(_refusal(question_id, "知识库中未收录该公司，无法回答。", route="none"))
+        if router_decision.route == "sql":
+            answer = await _database_answer(
+                question_id, question, roles, dataset_db, router_decision, trace, usage, model_settings, started
+            )
+            _close()
+            return _stamp(answer)
+        if router_decision.route == "doc":
+            decision = router_decision.doc
+        else:
+            verdict = await _route_by_model(question_id, question, router_decision, roles, usage, trace, model_settings)
+            trace.route.update(_route_trace(router_decision, verdict))
+            if verdict.route == "none":
+                _close()
+                if router_decision.doc is not None:
+                    text = "知识库未收录该公司的招股书，数据库中亦无对应数据，无法回答。"
+                else:
+                    text = "知识库中未收录该公司，无法回答。"
+                return _stamp(_refusal(question_id, text, route="none"))
+            if verdict.route == "sql":
+                answer = await _database_answer(
+                    question_id, question, roles, dataset_db, router_decision, trace, usage, model_settings, started
+                )
+                _close()
+                return _stamp(answer)
+            decision = router_decision.doc
+            if verdict.route == "hybrid" and decision is not None:
+                hybrid = True
+            elif decision is None:
+                # a verdict pointing at a document the corpus does not have:
+                # answer from the database alone
+                answer = await _database_answer(
+                    question_id, question, roles, dataset_db, router_decision, trace, usage, model_settings, started
+                )
+                _close()
+                return _stamp(answer)
+    else:
+        decision = resolve_company(registry, question)
+        trace.route = {
+            "route": "doc" if decision else "none",
+            "doc_id": decision.doc_id if decision else None,
+            "issuer": decision.issuer_full if decision else None,
+        }
+        if decision is None:
+            _close()
+            return _stamp(_refusal(question_id, "知识库中未收录该公司，无法回答。", route="none"))
 
     entry = registry.lookup(decision.doc_id)
     prompt = _specialist_prompt(question, decision.issuer_full)
-    model_settings = roles.settings.get("model_settings") if roles.settings else None
     held: dict[str, SpecialistDeps] = {}
 
     async def specialist_call(text: str, meter: dict[str, int]):
@@ -350,8 +417,7 @@ async def answer_question(
 
     if specialist_error is not None:
         trace.specialist = {"error": str(specialist_error)[:200]}
-        trace.latency_ms = int((time.perf_counter() - started) * 1000)
-        trace.usage = usage
+        _close()
         return _stamp(_refusal(question_id, "检索阶段内部错误，未能完成回答。", route="doc"))
 
     if report is None:
@@ -377,12 +443,177 @@ async def answer_question(
         )
         if min_effort_enforced:
             trace.specialist["min_effort_enforced"] = True
-        trace.latency_ms = int((time.perf_counter() - started) * 1000)
-        trace.usage = usage
+        _close()
         return _stamp(answer)
 
     evidence_pack = _evidence_for(report, deps)
-    prompt = _answerer_prompt(question, evidence_pack)
+    sql_deps: SqlDeps | None = None
+    if hybrid:
+        sql_deps, refusal = await _run_sql_leg(
+            question_id, question, roles, dataset_db, router_decision, trace, usage, model_settings
+        )
+        if refusal is not None:
+            # the database leg has nothing to add: answer from the document alone
+            trace.sql["hybrid_fallback"] = "数据库一侧无可用结果，仅按招股书作答"
+            trace.route["route"] = "doc"
+    answer = await _draft_answer(
+        question_id,
+        question,
+        kb,
+        roles,
+        usage,
+        trace,
+        model_settings,
+        evidence_pack=evidence_pack,
+        deps=deps,
+        sql_deps=sql_deps,
+        route="hybrid" if sql_deps is not None else "doc",
+    )
+    _close()
+    return _stamp(answer)
+
+
+async def _database_answer(
+    question_id,
+    question,
+    roles,
+    dataset_db,
+    router_decision: RouterDecision,
+    trace: QuestionTrace,
+    usage: dict,
+    model_settings,
+    started: float,
+) -> Answer:
+    """The sql route: one specialist loop over the database, then the draft."""
+    sql_deps, refusal = await _run_sql_leg(
+        question_id, question, roles, dataset_db, router_decision, trace, usage, model_settings
+    )
+    if refusal is not None:
+        return refusal
+    return await _draft_answer(
+        question_id,
+        question,
+        None,
+        roles,
+        usage,
+        trace,
+        model_settings,
+        evidence_pack=[],
+        deps=None,
+        sql_deps=sql_deps,
+        route="sql",
+    )
+
+
+async def _run_sql_leg(
+    question_id,
+    question,
+    roles,
+    dataset_db,
+    router_decision: RouterDecision,
+    trace: QuestionTrace,
+    usage: dict,
+    model_settings,
+) -> tuple[SqlDeps | None, Answer | None]:
+    """The SQL specialist's tool loop.
+
+    Returns the deps with the adopted query, or a refusal Answer when the
+    database side has nothing to stand on (empty result, budget, error). The
+    refusal carries the query as its provenance; a hybrid caller treats it as
+    "answer from the document alone".
+    """
+    hint = "；".join(f"{entity.kind} {entity.code}（{entity.matched_name}）" for entity in router_decision.entities.entities)
+    deps = SqlDeps(db_path=dataset_db, hint=hint)
+    prompt = _sql_specialist_prompt(question, hint)
+
+    async def sql_call(text: str, meter: dict[str, int]):
+        return await roles.sql_specialist.run(text, deps=deps, usage_limits=_specialist_limits(meter), model_settings=model_settings)
+
+    try:
+        result = await _call(question_id, "sql_specialist", partial(sql_call, prompt), usage)
+        _book(usage, result.usage.input_tokens, result.usage.output_tokens)
+        trace.log.extend(_message_events("sql_specialist", result.all_messages()))
+        report: SqlSpecialistReport = result.output
+    except UsageLimitExceeded:
+        trace.log.extend(_sql_log_events(deps))
+        trace.sql = {"stopped": f"step limit after {len(deps.log)} queries", "sql": deps.sql or None}
+        return None, _refusal(question_id, "数据库查询超出请求预算，未能完成回答。", route="sql", sql=deps.sql or None)
+    except Exception as exc:  # noqa: BLE001 - retried with backoff, then one refusal, not a crashed batch
+        trace.log.extend(_sql_log_events(deps))
+        trace.sql = {"error": str(exc)[:200]}
+        return None, _refusal(question_id, "数据库查询阶段内部错误，未能完成回答。", route="sql", sql=deps.sql or None)
+
+    trace.sql = {
+        "found": report.found,
+        "notes": report.notes[:200],
+        "queries": len(deps.log),
+        "sql": deps.sql or None,
+        "rows": len(deps.result.rows) if deps.result is not None else 0,
+    }
+    if not deps.sql:
+        notes = f"：{report.notes[:100]}" if report.notes else ""
+        return None, _refusal(question_id, f"数据库查询未得到可用结果{notes}。", route="sql", sql=deps.sql or None)
+    if deps.result is None or not deps.result.rows:
+        # the specialist ran its queries and they proved emptiness: the record
+        # is not there, and the query is the proof
+        trace.sql["empty"] = True
+        return None, _refusal(question_id, "数据库中无该记录。", route="sql", sql=deps.sql)
+    if not report.found:
+        notes = f"：{report.notes[:100]}" if report.notes else ""
+        return None, _refusal(question_id, f"数据库查询未得到可用结果{notes}。", route="sql", sql=deps.sql)
+    return deps, None
+
+
+async def _route_by_model(
+    question_id,
+    question,
+    router_decision: RouterDecision,
+    roles,
+    usage: dict,
+    trace: QuestionTrace,
+    model_settings,
+) -> RouteVerdict:
+    """The one routing-model call; a broken router falls back, never crashes."""
+    prompt = router_prompt(question, router_decision)
+
+    async def router_call(text: str, meter: dict[str, int]):
+        return await roles.router.run(text, usage_limits=_UsageMeter(meter=meter), model_settings=model_settings)
+
+    try:
+        result = await _call(question_id, "router", partial(router_call, prompt), usage)
+        _book(usage, result.usage.input_tokens, result.usage.output_tokens)
+        trace.log.extend(_message_events("router", result.all_messages()))
+        return result.output
+    except Exception as exc:  # noqa: BLE001 - the deterministic side still answers
+        fallback = "doc" if router_decision.doc is not None else "none"
+        trace.route["model_error"] = str(exc)[:200]
+        trace.route["model_fallback"] = fallback
+        print(f"[{question_id}] router failed ({str(exc)[:80]}); falling back to {fallback}", flush=True)
+        return RouteVerdict(route=fallback, reason="路由模型调用失败，按确定性解析回退")
+
+
+async def _draft_answer(
+    question_id,
+    question,
+    kb,
+    roles,
+    usage: dict,
+    trace: QuestionTrace,
+    model_settings,
+    *,
+    evidence_pack: list[dict],
+    deps: SpecialistDeps | None,
+    sql_deps: SqlDeps | None,
+    route: str,
+) -> Answer:
+    """The shared draft loop: answer from the evidence (and any SQL result),
+    gate the document citations, and let the verifier send it back once.
+
+    A sql route has no document evidence to gate: its provenance is the query,
+    and the verifier judges the draft against the query's rows.
+    """
+    doc_mode = deps is not None
+    prompt = _answerer_prompt(question, evidence_pack, sql_deps)
     verifier_reason = ""
     gate_outcome: GateOutcome | None = None
     draft: Draft | None = None
@@ -429,25 +660,27 @@ async def answer_question(
             # An answer whose own text says the fact is not in the document is
             # a refusal, whatever type the model filed it under.
             trace.draft = draft.model_dump() | {"coerced_to_refusal": "the draft itself says the fact is not disclosed"}
-            trace.latency_ms = int((time.perf_counter() - started) * 1000)
-            trace.usage = usage
-            return _stamp(_refusal(question_id, draft.answer, route="doc"))
+            return _refusal(question_id, draft.answer, route=route)
 
-        gate_outcome = apply_gate(kb, deps.evidence, draft.cited_spans)
-        trace.gate = {
-            "kept": gate_outcome.kept,
-            "replaced": gate_outcome.replaced,
-            "dropped": gate_outcome.dropped,
-        }
-        if gate_outcome.empty:
-            break  # nothing survives the gate; no point asking the verifier
+        if not doc_mode and draft.answer_type == "refusal":
+            break  # the sql route's own refusal stands; the query is its proof
 
-        verification = await _call(
-            question_id,
-            "verifier",
-            partial(verifier_call, _verifier_prompt(question, draft, gate_outcome.citations)),
-            usage,
+        if doc_mode:
+            gate_outcome = apply_gate(kb, deps.evidence, draft.cited_spans)
+            trace.gate = {
+                "kept": gate_outcome.kept,
+                "replaced": gate_outcome.replaced,
+                "dropped": gate_outcome.dropped,
+            }
+            if gate_outcome.empty:
+                break  # nothing survives the gate; no point asking the verifier
+
+        verifier_prompt = (
+            _verifier_prompt(question, draft, gate_outcome.citations)
+            if doc_mode
+            else _sql_verifier_prompt(question, draft, sql_deps)
         )
+        verification = await _call(question_id, "verifier", partial(verifier_call, verifier_prompt), usage)
         _book(usage, verification.usage.input_tokens, verification.usage.output_tokens)
         trace.log.extend(_message_events("verifier", verification.all_messages()))
         verdict: Verification = verification.output
@@ -457,14 +690,44 @@ async def answer_question(
         verifier_reason = verdict.reason
 
     trace.verification = verification_log
-    trace.latency_ms = int((time.perf_counter() - started) * 1000)
-    trace.usage = usage
     if draft_stopped:
         trace.draft = {"stopped": f"the answerer exceeded its {ANSWERER_STEP_LIMIT} requests"}
-        return _stamp(_refusal(question_id, "作答阶段超出请求预算，未能完成回答。", route="doc"))
-    answer = _finalize(question_id, draft, gate_outcome, verification_log, usage)
+        return _refusal(question_id, "作答阶段超出请求预算，未能完成回答。", route=route)
+    answer = _finalize(question_id, draft, gate_outcome, verification_log, usage, route=route, sql_deps=sql_deps)
     trace.draft = (draft.model_dump() | draft_notes) if draft else {}
-    return _stamp(answer)
+    return answer
+
+
+def _route_trace(decision: RouterDecision, verdict: RouteVerdict | None) -> dict:
+    """The routing decision and its evidence, as the trace shows it."""
+    route = verdict.route if verdict is not None else decision.route
+    payload = {
+        "route": route or None,
+        "decided_by": decision.decided_by,
+        "reason": (verdict.reason if verdict is not None else decision.reason)[:200],
+        "doc_id": decision.doc.doc_id if decision.doc else None,
+        "issuer": decision.doc.issuer_full if decision.doc else None,
+        "entities": [
+            {"kind": entity.kind, "code": entity.code, "matched_name": entity.matched_name, "basis": entity.basis}
+            for entity in decision.entities.entities
+        ],
+        "ambiguous_names": list(decision.entities.ambiguous_names),
+    }
+    if verdict is not None:
+        payload["model_verdict"] = {"route": verdict.route, "reason": verdict.reason[:200]}
+    return payload
+
+
+def _sql_log_events(deps: SqlDeps) -> list[dict]:
+    """The SQL specialist's queries and result digests for a stopped run."""
+    events: list[dict] = []
+    for item in deps.log:
+        events.append(
+            {"role": "sql_specialist", "event": "tool_call", "tool": item["tool"], "args": _short({"sql": item["sql"]}, TOOL_LOG_LIMIT)}
+        )
+        if "result" in item:
+            events.append({"role": "sql_specialist", "event": "tool_return", "tool": item["tool"], "content": item["result"]})
+    return events
 
 
 def _finalize(
@@ -473,15 +736,50 @@ def _finalize(
     gate: GateOutcome | None,
     verification_log: list[dict],
     usage: dict,
+    route: str = "doc",
+    sql_deps: SqlDeps | None = None,
 ) -> Answer:
-    if gate is None or gate.empty:
-        return _refusal(question_id, "证据在引用校验后全部被剔除，无法给出可溯源的回答。", route="doc")
+    """The answer as it leaves the pipeline, route and provenance attached.
+
+    On the sql route the query is the provenance: the draft's refusal stands
+    with the query as its proof, and an unsupported draft refuses with the
+    query still attached. On the hybrid route a refusal keeps the query too —
+    the database side remains true even when the document side failed the gate.
+    """
+    sql_text = sql_deps.sql if sql_deps is not None else None
     last = verification_log[-1] if verification_log else {"supported": False, "reason": "not verified"}
+    if route == "sql":
+        if draft is not None and draft.answer_type == "refusal":
+            return _refusal(question_id, draft.answer, route="sql", sql=sql_text)
+        if verification_log and not last["supported"]:
+            return _refusal(
+                question_id,
+                f"作答与查询结果经两次校验仍不被支持（{last['reason'][:60]}），为避免误导拒绝作答。",
+                route="sql",
+                sql=sql_text,
+            )
+        confidence = draft.confidence if last.get("supported") else min(0.4, draft.confidence)
+        return Answer(
+            question_id=question_id,
+            answer=draft.answer,
+            answer_type=draft.answer_type,
+            value=AnswerValue(number=draft.number, unit=_schema_unit(draft.unit)),
+            items=draft.items,
+            citations=[],
+            sql=sql_text,
+            route="sql",
+            confidence=confidence,
+            tokens={"input": usage.get("input", 0), "output": usage.get("output", 0)},
+        )
+    hybrid_sql = sql_text if route == "hybrid" else None
+    if gate is None or gate.empty:
+        return _refusal(question_id, "证据在引用校验后全部被剔除，无法给出可溯源的回答。", route=route, sql=hybrid_sql)
     if verification_log and not last["supported"]:
         return _refusal(
             question_id,
             f"作答与引用经两次校验仍不被支持（{last['reason'][:60]}），为避免误导拒绝作答。",
-            route="doc",
+            route=route,
+            sql=hybrid_sql,
         )
     answer_text = draft.answer
     if draft.answer_type == "list":
@@ -494,7 +792,8 @@ def _finalize(
         value=AnswerValue(number=draft.number, unit=_schema_unit(draft.unit)),
         items=draft.items,
         citations=[Citation(**c) for c in gate.citations],
-        route="doc",
+        sql=hybrid_sql,
+        route=route,
         confidence=confidence,
         tokens={"input": usage.get("input", 0), "output": usage.get("output", 0)},
     )
@@ -606,7 +905,18 @@ def _specialist_prompt(question: str, issuer: str) -> str:
     )
 
 
-def _answerer_prompt(question: str, evidence: list[dict]) -> str:
+def _answerer_prompt(question: str, evidence: list[dict], sql_deps: SqlDeps | None = None) -> str:
+    sql_section = _sql_rules(sql_deps) if sql_deps is not None else ""
+    if not evidence and sql_deps is not None:
+        # the sql route: the query result is the only evidence
+        return (
+            f"问题：{question}\n请依据以下数据库查询结果作答。要求：\n"
+            "1. answer_type：答案是数值就用 number 并填 number 与 unit（单位仅限 元/万元/亿元/%/股）；"
+            "答案是条目枚举用 list；查询结果不支持作答时用 refusal；\n"
+            "2. answer 直接回答所问，写明数值的口径（如交易日、报告类型）；cited_spans 留空——数据库侧以 sql 字段溯源；\n"
+            "3. 不要调用 calc——计数与聚合已在 SQL 里完成；结果确实为空或不含所问信息时如实拒答。\n"
+            "输出 JSON。\n\n" + _sql_block_text(sql_deps)
+        )
     lines: list[str] = []
     previous_section: str | None = None
     for entry in evidence:
@@ -631,6 +941,58 @@ def _answerer_prompt(question: str, evidence: list[dict]) -> str:
         "并在 answer 中说明文中未披露（可写明占位符与预计确定的时间）；\n"
         "6. 证据不足也要给出当前最优草稿，后续会有校验。\n"
         "输出 JSON。"
+    ) + sql_section
+
+
+def _sql_rules(sql_deps: SqlDeps) -> str:
+    """The database side's rules for a hybrid draft."""
+    return (
+        "\n\n数据库查询（本题数据库侧的证据，数值以这里为准）：\n"
+        + _sql_block_text(sql_deps)
+        + "\n数据库侧不引用文档：cited_spans 留空（溯源在 sql 字段，由代码填写）；"
+        "value 的数值取自查询结果，answer 中写明数值的口径（如交易日、报告类型）。"
+    )
+
+
+def _sql_block_text(sql_deps: SqlDeps, row_limit: int = 40, char_limit: int = 2400) -> str:
+    """The adopted query and its rows, as the answerer and verifier read them."""
+    lines = [f"最终 SQL：{sql_deps.sql}"]
+    result = sql_deps.result
+    if result is not None:
+        tail = "，超出 200 行上限已截断" if result.truncated else ""
+        lines.append(f"查询结果（共 {len(result.rows)} 行{tail}）：")
+        lines.append("列：" + " | ".join(result.columns))
+        lines.extend("  " + " | ".join(str(value) for value in row) for row in result.rows[:row_limit])
+        if len(result.rows) > row_limit:
+            lines.append(f"  ……其余 {len(result.rows) - row_limit} 行从略")
+    return "\n".join(lines)[:char_limit]
+
+
+def _sql_verifier_prompt(question: str, draft: Draft, sql_deps: SqlDeps) -> str:
+    return (
+        f"问题：{question}\n\n草稿：{draft.answer}\n"
+        f"（number={draft.number}，unit={draft.unit}，items={draft.items}）\n\n"
+        "数据库查询与结果：\n" + _sql_block_text(sql_deps) + "\n\n"
+        "仅依据以上信息判断草稿是否被查询结果支持、数值与单位是否一致。"
+        "草稿中的数值若能由查询结果中的数字直接推算（四则运算，或增长率=（本期-上期）/上期），且推算正确，视为支持。"
+        "查询结果不含所问信息时视为不支持。"
+        "输出 JSON：supported（true/false）与 reason。不要使用其他知识。"
+    )
+
+
+def _sql_specialist_prompt(question: str, hint: str) -> str:
+    hint_line = f"\n路由已解析的数据库标识：{hint}\n" if hint else ""
+    return (
+        f"问题：{question}\n{hint_line}\n"
+        "你只能通过 run_sql 工具查询数据库（只读，SELECT）。数据库共十张表，字段如下：\n"
+        f"{SCHEMA_DIGEST}\n\n查询须知：\n{QUERY_FACTS}\n\n"
+        "模型请求预算共 10 次，每次请求可以并行发起多个互不依赖的查询：\n"
+        "1. 写完整的 SELECT 一次执行；被拒绝或报错时，按返回的原因修改后重试；\n"
+        "2. 计数、求和、平均、涨幅直接在 SQL 里完成；\n"
+        "3. 得到可用结果后立即结束：sql 字段原样填写最终采用的查询，notes 写明关键数字；不要为验证而重复查询；\n"
+        "4. 问题未指明口径（行业分类标准、报告类型）而口径影响结果时，两种口径分别查询、分别报告；\n"
+        "5. 空结果先复查日期区间与列名再换写法；确实无记录时 found=false，notes 说明查过的条件。\n"
+        "完成后输出 JSON：found（是否得到可用结果）、sql（最终采用的查询原文）、notes。"
     )
 
 
@@ -659,18 +1021,34 @@ async def answer_batch(
     roles: Roles,
     questions: list[tuple[str, str]],
     traces_dir: Path | None = None,
+    *,
+    dataset_db=None,
+    links: EntityLinks | None = None,
 ) -> list[Answer]:
     """Answer a list of questions; one broken question never breaks the batch.
 
     Every question's outcome is printed as it completes, so a log alone shows
-    which questions succeeded, which refused and why — with the specialist's
-    tool steps on the line below.
+    which questions succeeded, which refused and why — with each role's tool
+    steps on the lines below. With the dataset database available (and routing
+    not switched off), the entity resolver is built once here and handed to
+    every question; a missing database degrades to doc-only routing, loudly.
     """
+    resolver: EntityResolver | None = None
+    if dataset_db is not None and roles.routing != "doc_only":
+        if Path(dataset_db).exists():
+            resolver = EntityResolver(derive_ground_tables(Path(dataset_db)), links or EntityLinks([]))
+        else:
+            print(
+                f"warning: dataset database not found at {dataset_db}; routing falls back to doc_only",
+                flush=True,
+            )
     answers: list[Answer] = []
     for question_id, question in questions:
         trace = QuestionTrace(question_id=question_id)
         try:
-            answer = await answer_question(question_id, question, kb, registry, roles, trace)
+            answer = await answer_question(
+                question_id, question, kb, registry, roles, trace, resolver=resolver, dataset_db=dataset_db
+            )
             trace.error = ""
         except Exception as exc:  # noqa: BLE001 - the batch survives anything single question throws
             trace.error = f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -681,6 +1059,7 @@ async def answer_batch(
         spec = trace.specialist or {}
         summary = [
             f"[{question_id}] {answer.answer_type}",
+            f"route={answer.route}",
             f"citations={len(answer.citations)}",
             f"{answer.latency_ms} ms",
             f"tokens {answer.tokens.input}/{answer.tokens.output}",
@@ -691,11 +1070,17 @@ async def answer_batch(
             summary.append(f"steps={spec.get('steps')} searches={spec.get('searches')}")
             if spec.get("stopped"):
                 summary.append("STEP LIMIT")
+        if trace.sql:
+            sql_info = trace.sql
+            summary.append(f"sql_queries={sql_info.get('queries')}" + (" EMPTY" if sql_info.get("empty") else ""))
+            if sql_info.get("stopped"):
+                summary.append("SQL STEP LIMIT")
         summary.append(f"ERROR {trace.error}" if trace.error else answer.answer[:60])
         print(" | ".join(summary), flush=True)
         # The tool calls of the run, in order, one line per role: what the
-        # specialist read, and how much the answerer calculated.
-        for role in ("specialist", "answerer"):
+        # specialist read, what the SQL specialist queried, and how much the
+        # answerer calculated.
+        for role in ("specialist", "sql_specialist", "answerer"):
             calls = [
                 event
                 for event in trace.log
@@ -706,4 +1091,6 @@ async def answer_batch(
             if calls:
                 digest = "; ".join(f"{call['tool']}({_short(call['args'], 60)})" for call in calls)
                 print(f"    {role}: {digest[:600]}", flush=True)
+        if trace.route.get("model_verdict") or trace.route.get("model_fallback"):
+            print(f"    router: {_short(trace.route, 300)}", flush=True)
     return answers

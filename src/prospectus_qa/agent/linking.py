@@ -22,6 +22,7 @@ overwritten by a re-run, and unreviewed drafts do not take part in resolution.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,7 +31,10 @@ import yaml
 from pydantic import BaseModel
 
 from ..ingest.registry import Registry
+from ..text import normalize_for_match
 from .routing import _SUFFIXES as COMPANY_SUFFIXES
+from .routing import DERIVED_MIN_CHARS, resolve_company
+from .sql import connect_dataset
 
 DATASET_DB_RELATIVE = Path("dataset") / "博金杯比赛数据.db"
 STOCK_HOLDINGS_TABLE = "基金股票持仓明细"
@@ -41,14 +45,21 @@ ENTITY_LINKS_FILENAME = "entity_links.yaml"
 MIN_CANDIDATE_NAME_CHARS = 2
 """Library names shorter than this match too much; even a reviewed layer
 should not see one-character candidates."""
+MIN_CONTAINMENT_CHARS = DERIVED_MIN_CHARS
+"""A library name must be at least this long to be found inside a question:
+below it the containment rule matches too much (国电 in every 国电… question).
+Exact equality of the whole question has no floor — a bare name is precise
+enough at any length."""
 
+REVIEWED_BASIS = "已审链接"
+EXACT_BASIS = "库内名称精确命中"
+CONTAINMENT_BASIS = "库内名称包含命中"
+BARE_CODE_BASIS = "问题中的裸代码"
+_BASIS_RANK = {REVIEWED_BASIS: 0, EXACT_BASIS: 1, CONTAINMENT_BASIS: 2, BARE_CODE_BASIS: 3}
 
-def connect_dataset(db_path: Path) -> sqlite3.Connection:
-    """A read-only connection to the dataset database; the source is never written."""
-    resolved = db_path.resolve()
-    if not resolved.exists():
-        raise FileNotFoundError(f"dataset database not found: {db_path}")
-    return sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True)
+_CODE_LENGTHS = (4, 5, 6)
+"""Digit runs of these lengths can be stock codes (A-share six digits, HK five);
+an eight-digit run is a date."""
 
 
 @dataclass(frozen=True)
@@ -300,3 +311,133 @@ def _candidates_for(core: str, tables: GroundTables) -> list[LinkCandidate]:
             if better:
                 found[stock.code] = LinkCandidate(code=stock.code, name=name)
     return sorted(found.values(), key=lambda item: (item.name != core, -len(item.name), item.name))
+
+
+def load_ground_tables(output_dir: Path) -> GroundTables:
+    """The ground tables saved by :func:`save_ground_tables`."""
+    output_dir = Path(output_dir)
+    stocks_payload = json.loads((output_dir / STOCKS_FILENAME).read_text(encoding="utf-8"))
+    funds_payload = json.loads((output_dir / FUNDS_FILENAME).read_text(encoding="utf-8"))
+    stocks = [
+        StockEntry(
+            code=item["code"],
+            canonical=item["canonical"],
+            names=[(name, count) for name, count in item["names"]],
+        )
+        for item in stocks_payload.get("stocks", [])
+    ]
+    funds = [
+        FundEntry(code=item["code"], full=item["full"], short=item["short"])
+        for item in funds_payload.get("funds", [])
+    ]
+    return GroundTables(stocks=stocks, funds=funds)
+
+
+@dataclass(frozen=True)
+class ResolvedEntity:
+    """One database identifier a question names, with the evidence for it."""
+
+    kind: str
+    """``stock`` or ``fund``."""
+    code: str
+    matched_name: str
+    basis: str
+    """How the name was tied to the code: a reviewed link, an exact or
+    containment hit on a ground-table name, or a bare code in the question."""
+
+
+@dataclass(frozen=True)
+class Resolution:
+    entities: list[ResolvedEntity]
+    ambiguous_names: list[str]
+    """Names that hit several codes at once; they resolve to nothing and are
+    reported so the trace can show why."""
+
+    @property
+    def stock_codes(self) -> list[str]:
+        return [entity.code for entity in self.entities if entity.kind == "stock"]
+
+
+class EntityResolver:
+    """Resolves the database-side identifiers a question text names.
+
+    Three sources, strongest first: a reviewed issuer link (via the same
+    company resolution the router uses), ground-table names (exact hit at any
+    length, containment at four characters or more), and bare stock codes. A
+    name that hits several codes resolves to nothing.
+    """
+
+    def __init__(self, tables: GroundTables, links: EntityLinks | None = None) -> None:
+        self._links = links if links is not None else EntityLinks([])
+        self._names: dict[str, dict[str, set[str]]] = {}
+        for stock in tables.stocks:
+            for name, _count in stock.names:
+                self._names.setdefault(name, {}).setdefault("stock", set()).add(stock.code)
+        for fund in tables.funds:
+            for name in (fund.full, fund.short):
+                if name:
+                    self._names.setdefault(name, {}).setdefault("fund", set()).add(fund.code)
+        self._codes = {stock.code for stock in tables.stocks}
+
+    def reviewed_code_for(self, doc_id: str) -> str:
+        """The stock code a reviewed link ties to ``doc_id``, or empty.
+
+        An unreviewed draft never counts: the database side of an issuer is
+        unknown until a human confirms it.
+        """
+        link = self._links.lookup(doc_id)
+        if link is not None and link.reviewed:
+            return link.stock_code
+        return ""
+
+    def resolve(self, question: str, registry: Registry) -> Resolution:
+        """The entities the question names, deterministically ordered."""
+        normalized = normalize_for_match(question)
+        found: dict[tuple[str, str], ResolvedEntity] = {}
+        ambiguous: set[str] = set()
+        self._resolve_reviewed_link(question, registry, found)
+        for name, by_kind in self._names.items():
+            if name == normalized:
+                basis = EXACT_BASIS
+            elif len(name) >= MIN_CONTAINMENT_CHARS and name in normalized:
+                basis = CONTAINMENT_BASIS
+            else:
+                continue
+            for kind, codes in by_kind.items():
+                if len(codes) > 1:
+                    ambiguous.add(name)
+                    continue
+                self._offer(found, ResolvedEntity(kind=kind, code=next(iter(codes)), matched_name=name, basis=basis))
+        for run in re.findall(r"\d+", normalized):
+            if len(run) in _CODE_LENGTHS and run in self._codes:
+                self._offer(found, ResolvedEntity(kind="stock", code=run, matched_name=run, basis=BARE_CODE_BASIS))
+        entities = sorted(found.values(), key=lambda entity: (entity.kind, entity.code))
+        return Resolution(entities=entities, ambiguous_names=sorted(ambiguous))
+
+    def _resolve_reviewed_link(
+        self, question: str, registry: Registry, found: dict[tuple[str, str], ResolvedEntity]
+    ) -> None:
+        decision = resolve_company(registry, question)
+        if decision is None:
+            return
+        link = self._links.lookup(decision.doc_id)
+        if link is not None and link.reviewed and link.stock_code:
+            self._offer(
+                found,
+                ResolvedEntity(
+                    kind="stock", code=link.stock_code, matched_name=decision.matched_name, basis=REVIEWED_BASIS
+                ),
+            )
+
+    @staticmethod
+    def _offer(found: dict[tuple[str, str], ResolvedEntity], entity: ResolvedEntity) -> None:
+        """Keep the strongest evidence per identifier."""
+        key = (entity.kind, entity.code)
+        current = found.get(key)
+        if current is None or _evidence_rank(entity) < _evidence_rank(current):
+            found[key] = entity
+
+
+def _evidence_rank(entity: ResolvedEntity) -> tuple[int, int, str]:
+    """Strongest evidence first: basis rank, then the longer matched name."""
+    return (_BASIS_RANK[entity.basis], -len(entity.matched_name), entity.matched_name)

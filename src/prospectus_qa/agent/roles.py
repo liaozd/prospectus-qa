@@ -29,6 +29,8 @@ from pydantic_ai import Agent, RunContext
 
 from ..llm.client import ModelClients
 from ..storage.kb import KnowledgeBase
+from .router import build_router
+from .sql import build_sql_specialist
 from .tools import find_sections, list_section, page_headings, read_page, read_table, search_doc
 
 RESULT_LOG_LIMIT = 400
@@ -308,13 +310,22 @@ class Roles:
     answerer: Agent[None, Draft]
     verifier: Agent[None, Verification]
     settings: Any = None
+    router: Any = None
+    """The intent-routing agent (P1); None keeps the pipeline on P0's doc-only path."""
+    sql_specialist: Any = None
+    """The database specialist (P1); None keeps the pipeline on P0's doc-only path."""
+    routing: str = "auto"
+    """``auto`` routes between document and database; ``doc_only`` restores P0."""
 
 
-def build_roles(clients: ModelClients) -> Roles:
-    """The three agents of one profile, built once and reused per question."""
+def build_roles(clients: ModelClients, routing: str = "auto") -> Roles:
+    """The agents of one profile, built once and reused per question."""
     return Roles(
         specialist=build_specialist(clients),
         answerer=build_answerer(clients),
         verifier=build_verifier(clients),
         settings={"model_settings": clients.settings},
+        router=build_router(clients),
+        sql_specialist=build_sql_specialist(clients),
+        routing=routing,
     )

@@ -104,3 +104,57 @@ def test_a_question_line_missing_fields_is_reported_with_its_line(tmp_path: Path
 
     with pytest.raises(ValueError, match=r"questions.jsonl:2"):
         read_questions(bad)
+
+
+def test_discipline_gates_per_route() -> None:
+    # doc: citations yes, sql no
+    check_discipline(make_answer())
+    with pytest.raises(AnswerError, match="must not carry sql"):
+        check_discipline(make_answer(sql="SELECT 1"))
+
+    # sql: provenance is the query, never a document citation
+    sql_answer = make_answer(
+        answer="该股票当日收盘价为 185.50 元。",
+        value=AnswerValue(number=185.5, unit="元"),
+        citations=[],
+        sql="SELECT \"收盘价(元)\" FROM A股票日行情表 WHERE 股票代码='300672'",
+        route="sql",
+    )
+    check_discipline(sql_answer)
+    with pytest.raises(AnswerError, match="must carry its query"):
+        check_discipline(make_answer(value=AnswerValue(number=185.5, unit="元"), citations=[], route="sql"))
+    with pytest.raises(AnswerError, match="must not carry document citations"):
+        check_discipline(make_answer(sql="SELECT 1", route="sql"))
+
+    # hybrid: both sources, both provenances
+    hybrid = make_answer(
+        sql="SELECT 1",
+        citations=[Citation(doc_id="f587", pdf_page=3, printed_page="1-1-2", quote="发行股数 1,684.4092 万股")],
+        route="hybrid",
+    )
+    check_discipline(hybrid)
+    with pytest.raises(AnswerError, match="must carry its query"):
+        check_discipline(make_answer(route="hybrid"))
+    with pytest.raises(AnswerError, match="must cite at least one span"):
+        check_discipline(make_answer(citations=[], sql="SELECT 1", route="hybrid"))
+
+    # refusals on the sql and hybrid routes may keep the query as provenance
+    sql_refusal = make_answer(
+        answer_type="refusal",
+        answer="数据库无该记录。",
+        value=AnswerValue(),
+        citations=[],
+        sql="SELECT * FROM A股票日行情表 WHERE 交易日='20220104'",
+        route="sql",
+    )
+    check_discipline(sql_refusal)
+    hybrid_refusal = make_answer(
+        answer_type="refusal", answer="未能确认。", value=AnswerValue(), citations=[], sql="SELECT 1", route="hybrid"
+    )
+    check_discipline(hybrid_refusal)
+
+    # none-route answers stay plain
+    with pytest.raises(AnswerError, match="must not carry sql"):
+        check_discipline(
+            make_answer(answer_type="refusal", answer="未收录。", value=AnswerValue(), citations=[], sql="SELECT 1", route="none")
+        )

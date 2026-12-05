@@ -1,6 +1,7 @@
 import pytest
 
 from prospectus_qa.data.manifest import build_manifest
+from prospectus_qa.llm.config import CHAT_BASE_URL_ENV, EMBED_BASE_URL_ENV, PROFILE_ENV
 
 PDF = b"%PDF-1.4\nfake"
 
@@ -12,6 +13,18 @@ MINI_FILES: dict[str, bytes] = {
     "question.json": b'{"id": 0}\n',
     "dataset/数据.db": b"SQLite format 3\x00" + b"\x00" * 100,
 }
+
+
+@pytest.fixture(autouse=True)
+def no_machine_llm_env(monkeypatch):
+    """Keep the developer's .env out of the tests.
+
+    Tests that exercise the command line load the real `.env`, and its model
+    overrides would leak into every later test that reads configuration. Each
+    test pins whatever model environment it needs.
+    """
+    for name in (PROFILE_ENV, CHAT_BASE_URL_ENV, EMBED_BASE_URL_ENV):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture

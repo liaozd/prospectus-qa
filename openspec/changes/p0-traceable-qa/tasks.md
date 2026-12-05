@@ -22,7 +22,7 @@
 - [x] 3.1 实现 `config/models.yaml` 的 profile 结构（服务地址、凭据引用名、模型名、角色覆盖），验证单测覆盖配置加载、缺凭据报错、按角色覆盖模型
 - [x] 3.2 Spike A（需要 API key）：用 pydantic-ai 接百炼，核对三项门控（token 用量可读、工具调用可用、结构化输出重试有上限），验证结论写入 `docs/spikes.md`；通过则采用，否则回退到 openai SDK 加 pydantic 的薄循环并记录原因
 - [x] 3.3 实现统一客户端（Chat Completions 与 Embeddings、非流式、temperature 0、固定种子、关闭思考模式、有上限的重试）与按题用量累加器，验证单测用测试内的桩服务覆盖成功、两次失败后成功、持续失败、用量求和（聊天部分的实现方式取决于 3.2 的结论）
-- [ ] 3.4 （需要 API key）选定托管 profile 的模型：在实测可用的 qwen3.5-27b、qwen3.6-27b、qwen3.8-27b、qwen3.5-35b-a3b、qwen3.6-35b-a3b、qwen4-35b-a3b 中，用 10 道带工具调用的题比较成功率、延迟与价格，并确认所选模型的权重公开，验证结论写入 `docs/spikes.md` 与 README 的模型表
+- [x] 3.4 （需要 API key）选定托管 profile 的模型：在实测可用的 qwen3.5-27b、qwen3.6-27b、qwen3.8-27b、qwen3.5-35b-a3b、qwen3.6-35b-a3b、qwen4-35b-a3b 中，用 10 道带工具调用的题比较成功率、延迟与价格，并确认所选模型的权重公开，验证结论写入 `docs/spikes.md` 与 README 的模型表（2026-12-05 关闭：五个候选在官方端点与用户开通的专属按量端点上均因账号“仅使用免费额度”模式 403，对比不可行，按可用性排除；选定 qwen4-35b-a3b——10 题解出 9 题，工具调用与结构化输出在两个端点上均验证通过，权重公开（`Qwen/Qwen4-35B-A3B`，Apache-2.0）且可自行部署；价格对比未做，开通额度后可用 `scripts/spike_model_selection.py` 补跑）
 - [x] 3.5 验证仓库内配置文件没有任何密钥明文，凭据只以引用名出现
 
 ## 4. 入库流水线

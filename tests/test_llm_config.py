@@ -5,6 +5,8 @@ import pytest
 from pydantic import ValidationError
 
 from prospectus_qa.llm.config import (
+    CHAT_BASE_URL_ENV,
+    EMBED_BASE_URL_ENV,
     Endpoint,
     MissingCredentialError,
     ModelConfigError,
@@ -96,6 +98,27 @@ def test_missing_credential_is_reported_by_variable_name(tmp_path, monkeypatch):
 def test_base_url_must_be_http():
     with pytest.raises(ValidationError):
         Endpoint(base_url="chat.example/v1", model="m")
+
+
+def test_the_environment_replaces_base_urls_without_touching_the_yaml(tmp_path, monkeypatch):
+    config = ModelsConfig.load(write(tmp_path))
+    monkeypatch.setenv(CHAT_BASE_URL_ENV, "https://pay-as-you-go.example/v1/")
+    monkeypatch.setenv(EMBED_BASE_URL_ENV, "http://127.0.0.1:9009/v1")
+
+    overridden = ModelsConfig.load(write(tmp_path))
+
+    assert overridden.profile().chat.base_url == "https://pay-as-you-go.example/v1"
+    assert overridden.profile("cpu").chat.base_url == "https://pay-as-you-go.example/v1"
+    assert overridden.profile().embed.base_url == "http://127.0.0.1:9009/v1"
+    assert config.profile().chat.base_url == "https://chat.example/v1"  # the loaded object is untouched
+    assert overridden.profile().chat.model == "big-model"  # only the URL moves
+
+
+def test_an_unusable_base_url_from_the_environment_is_reported(tmp_path, monkeypatch):
+    monkeypatch.setenv(CHAT_BASE_URL_ENV, "not-a-url")
+
+    with pytest.raises(ModelConfigError, match="PROSPECTUS_QA_LLM_CHAT_BASE_URL"):
+        ModelsConfig.load(write(tmp_path))
 
 
 def test_unreadable_or_invalid_files_are_model_config_errors(tmp_path):

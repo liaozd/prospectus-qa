@@ -4,6 +4,9 @@
 # only names the environment variable (in the gitignored .env) that holds its key.
 #
 # Override the active profile with PROSPECTUS_QA_LLM_PROFILE or run.py --profile.
+# A base_url can be replaced from the environment without editing this file:
+# PROSPECTUS_QA_LLM_CHAT_BASE_URL / PROSPECTUS_QA_LLM_EMBED_BASE_URL apply to
+# every profile (for example to point the hosted profile at a paid endpoint).
 active_profile: dashscope
 
 # Deterministic decoding: no sampling, a fixed seed where the backend accepts one.

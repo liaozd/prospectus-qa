@@ -92,7 +92,7 @@ uv run python -m prospectus_qa data ensure --repair
 
 应用配置在 `config/settings.yaml`。环境变量可以覆盖其中的值：前缀是 `PROSPECTUS_QA_`，用 `__` 表示嵌套，例如 `PROSPECTUS_QA_DATASET__DIR` 指定数据集目录，`PROSPECTUS_QA_CONFIG_DIR` 指定配置目录。
 
-凭据不写进任何纳入版本库的文件。它们放在仓库根目录的 `.env`（已被忽略）里，配置中只出现变量名，例如 `DASHSCOPE_API_KEY`。
+凭据不写进任何纳入版本库的文件。它们放在仓库根目录的 `.env`（已被忽略）里，配置中只出现变量名，例如 `DASHSCOPE_API_KEY`。需要配哪些变量见模板 `.env.example`：复制为 `.env` 后填入自己的值即可。
 
 ## 模型
 
@@ -103,7 +103,7 @@ uv run python -m prospectus_qa data ensure --repair
 | `dashscope` | `qwen4-35b-a3b`（阿里云百炼托管） | `BAAI/bge-m3`（本地） | 是：`Qwen/Qwen4-35B-A3B`，Apache-2.0 | 开发期，没有 GPU 的机器 |
 | `local` | `Qwen/Qwen3-14B-AWQ`（vLLM，本地） | `BAAI/bge-m3`（本地） | 是，Apache-2.0 | 目标机，RTX 4060 Ti 16GB |
 
-切换 profile：修改 `active_profile`，或设置环境变量 `PROSPECTUS_QA_LLM_PROFILE`。选型的依据见 `docs/spikes.md`。百炼上其余的开源候选在 2026-12-05 因免费额度用完无法参与对比，开通额度后可以用 `scripts/spike_model_selection.py` 补做。
+切换 profile：修改 `active_profile`，或设置环境变量 `PROSPECTUS_QA_LLM_PROFILE`。接入地址同样可不改文件直接换：`PROSPECTUS_QA_LLM_CHAT_BASE_URL` 与 `PROSPECTUS_QA_LLM_EMBED_BASE_URL` 会覆盖 `models.yaml` 里所有 profile 的对应地址。托管模型已选定 qwen4-35b-a3b：其余五个开源候选因账号“仅使用免费额度”模式在两个端点上均 403，无法参与对比（开通后可用 `scripts/spike_model_selection.py` 补跑），依据见 `docs/spikes.md`。
 
 ## 开发命令
 

@@ -17,6 +17,9 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 MODELS_FILENAME = "models.yaml"
 PROFILE_ENV = "PROSPECTUS_QA_LLM_PROFILE"
+CHAT_BASE_URL_ENV = "PROSPECTUS_QA_LLM_CHAT_BASE_URL"
+EMBED_BASE_URL_ENV = "PROSPECTUS_QA_LLM_EMBED_BASE_URL"
+"""Environment replaces a base_url of every profile, without touching the tracked YAML."""
 
 
 class ModelConfigError(Exception):
@@ -97,6 +100,7 @@ class ModelsConfig(BaseModel):
             config = cls.model_validate(data)
         except ValidationError as exc:
             raise ModelConfigError(f"invalid model configuration {path}: {exc}") from exc
+        _apply_base_url_env(config)
         config.profile()  # the active profile must exist
         return config
 
@@ -120,3 +124,18 @@ class ModelsConfig(BaseModel):
         """Return the chat model for ``role``: its override if it has one, else the profile's."""
         override = self.roles.get(role or "")
         return override.chat_model if override else self.profile(profile).chat.model
+
+
+def _apply_base_url_env(config: ModelsConfig) -> None:
+    """Replace base_urls from the environment, e.g. a paid endpoint instead of the YAML's."""
+    for field, env in (("chat", CHAT_BASE_URL_ENV), ("embed", EMBED_BASE_URL_ENV)):
+        value = os.environ.get(env)
+        if not value:
+            continue
+        for profile in config.profiles.values():
+            endpoint: Endpoint = getattr(profile, field)
+            try:
+                replaced = endpoint.model_validate({**endpoint.model_dump(), "base_url": value.rstrip("/")})
+            except ValidationError as exc:
+                raise ModelConfigError(f"{env} is not a usable base_url: {exc}") from exc
+            setattr(profile, field, replaced)

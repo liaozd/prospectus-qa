@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import Literal
 
 from ..config import Settings
+from ..storage.kb import DocumentStats, KnowledgeBase
 from ..text import is_verbatim
-from .kb import DocumentStats, KnowledgeBase
 from .merge import merge_tables
 from .page_labels import label_pages
 from .page_text import PageTextError, canonical_document, fidelity_stats

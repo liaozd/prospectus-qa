@@ -11,7 +11,6 @@ from .contract import (
     ParsedTable,
     ParserInfo,
 )
-from .kb import DocumentStats, KnowledgeBase
 from .merge import (
     ADJACENT_PAGES,
     LogicalTable,
@@ -44,14 +43,7 @@ from .page_text import (
     read_page,
 )
 from .parser import BLOCK_KINDS, PINNED_ENV, MineruParser, ParseError, Parser
-from .pipeline import (
-    AuditReport,
-    DocumentResult,
-    citation_spot_check,
-    ingest_corpus,
-    plan_documents,
-)
-from .registry import RegistryEntry
+from .registry import Registry, RegistryEntry
 from .sections import Section, SectionTree, build_sections, level_of
 from .tables import cells_from_html, cells_from_markdown, parse_table
 
@@ -59,13 +51,11 @@ __all__ = [
     "ADJACENT_PAGES",
     "BLOCK_KINDS",
     "PINNED_ENV",
-    "AuditReport",
     "BBox",
     "BlockKind",
     "CanonicalBlock",
     "CanonicalDocument",
     "CanonicalPage",
-    "DocumentResult",
     "DocumentStats",
     "FidelityStats",
     "KnowledgeBase",
@@ -84,6 +74,7 @@ __all__ = [
     "Parser",
     "ParserInfo",
     "RawPage",
+    "Registry",
     "RegistryEntry",
     "RejectReason",
     "RejectedPiece",
@@ -97,15 +88,12 @@ __all__ = [
     "canonical_document",
     "cells_from_html",
     "cells_from_markdown",
-    "citation_spot_check",
     "extract_pages",
     "fidelity_stats",
-    "ingest_corpus",
     "label_pages",
     "level_of",
     "merge_tables",
     "parse_label",
     "parse_table",
-    "plan_documents",
     "read_page",
 ]

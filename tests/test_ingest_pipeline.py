@@ -15,15 +15,14 @@ from make_pdf import make_pdf
 from prospectus_qa.ingest import (
     BBox,
     BlockKind,
-    KnowledgeBase,
     ParsedBlock,
     ParsedDocument,
     ParsedPage,
     ParseError,
     ParserInfo,
-    plan_documents,
 )
-from prospectus_qa.ingest.pipeline import citation_spot_check, ingest_corpus
+from prospectus_qa.ingest.pipeline import citation_spot_check, ingest_corpus, plan_documents
+from prospectus_qa.storage import KnowledgeBase
 
 DOCS = ("1111", "1122", "2222", "3333")
 AMBIGUOUS_PREFIX = "11"

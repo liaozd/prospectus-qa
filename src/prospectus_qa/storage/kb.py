@@ -26,13 +26,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Self
 
+from ..ingest.contract import BlockKind, ParsedBlock, ParsedDocument
+from ..ingest.merge import MergeReport
+from ..ingest.page_labels import PageLabel
+from ..ingest.page_text import CanonicalBlock, CanonicalDocument
+from ..ingest.registry import RegistryEntry
+from ..ingest.sections import SectionTree, _titles_of
 from ..text import normalize_for_match
-from .contract import BlockKind, ParsedBlock, ParsedDocument
-from .merge import MergeReport
-from .page_labels import PageLabel
-from .page_text import CanonicalBlock, CanonicalDocument
-from .registry import RegistryEntry
-from .sections import SectionTree, _titles_of
 
 SCHEMA_VERSION = "1"
 CHUNK_KINDS = frozenset({BlockKind.TEXT})
@@ -184,23 +184,32 @@ class KnowledgeBase:
             for name in tables
         }
 
-    def search_chunks(self, query: str, limit: int = 5) -> list[tuple[str, int, int, str]]:
+    def search_chunks(
+        self, query: str, limit: int = 5, doc_id: str | None = None
+    ) -> list[tuple[str, int, int, str]]:
         """FTS5 hits for a literal substring, as ``(doc_id, page_no, block_no, text)``.
 
         Both sides are matched in their normalized form (the one rule of
         ``text.normalize_for_match``), so a term a line break splits in the page
         text is still found; the returned ``text`` is the block's verbatim text.
         The query is one quoted phrase, which under the trigram tokenizer means
-        ordinary substring search; FTS query syntax is not exposed.
+        ordinary substring search; FTS query syntax is not exposed. ``doc_id``
+        scopes the search to one document.
         """
         needle = normalize_for_match(query)
         if not needle:
             return []
+        condition, parameters = "WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?", [f'"{needle}"', limit]
+        if doc_id is not None:
+            condition, parameters = (
+                "WHERE chunks_fts MATCH ? AND c.doc_id = ? ORDER BY rank LIMIT ?",
+                [f'"{needle}"', doc_id, limit],
+            )
         return self.connection.execute(
             "SELECT c.doc_id, c.page_no, c.block_no, c.text "
             "FROM chunks_fts f JOIN chunks c ON c.chunk_id = f.rowid "
-            "WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?",
-            (f'"{needle}"', limit),
+            f"{condition}",
+            parameters,
         ).fetchall()
 
     def replace_document(

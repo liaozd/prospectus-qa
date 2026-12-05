@@ -40,3 +40,20 @@ def mini_dataset(tmp_path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     return root, build_manifest(root), dict(MINI_FILES)
+
+
+@pytest.fixture
+def sample_kb(tmp_path):
+    """A knowledge base holding the shared sample document."""
+    from sample_corpus import sample_documents
+
+    from prospectus_qa.ingest import build_sections, label_pages, merge_tables
+    from prospectus_qa.storage import KnowledgeBase
+
+    parsed, canonical = sample_documents()
+    base = KnowledgeBase(tmp_path / "sample.sqlite")
+    base.replace_document(
+        parsed, canonical, label_pages(parsed, canonical), merge_tables(parsed), build_sections(parsed, canonical)
+    )
+    yield base
+    base.close()

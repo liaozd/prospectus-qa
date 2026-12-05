@@ -34,14 +34,18 @@ class DatasetSettings(BaseModel):
 
 
 class IngestSettings(BaseModel):
-    """How ingestion reaches the layout parser.
+    """How ingestion reaches the layout parser and where its outputs land.
 
     ``mineru_kit`` is the ``mineru-kit`` command of the pinned MinerU environment
     in ``tools/mineru`` (``make mineru``); a path is taken relative to the
-    working directory, a bare name is looked up on ``PATH``.
+    working directory, a bare name is looked up on ``PATH``. The knowledge base,
+    the parse cache and the audit report live under the gitignored ``artifacts/``.
     """
 
     mineru_kit: str = "tools/mineru/.venv/bin/mineru-kit"
+    kb_path: Path = Path("artifacts/kb/kb.sqlite")
+    work_dir: Path = Path("artifacts/parse")
+    report_path: Path = Path("artifacts/ingest-report.json")
 
 
 class Settings(BaseSettings):

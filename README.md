@@ -88,6 +88,29 @@ export PROSPECTUS_QA_DATASET__BASE_URL=https://mirror.example/path
 uv run python -m prospectus_qa data ensure --repair
 ```
 
+## 入库：从 PDF 到知识库
+
+入库把 PDF 解析成带结构的知识库（一个 SQLite 文件），供问答检索与引用。运行前需要 `make mineru` 安装解析环境，数据集会自动补齐：
+
+```bash
+# 全量（80 份）
+uv run python -m prospectus_qa ingest run
+
+# 样本模式：只入库清单里的文档（全称或唯一前缀）
+make ingest-sample        # 等价于 --docs f5872902,d336d607,54c7b3ab,d6867ff3,11463b65
+
+# 从头重建知识库
+uv run python -m prospectus_qa ingest run --force
+```
+
+断点续跑有两层：已入库的文档直接跳过；已完成的 MinerU 解析缓存在 `artifacts/parse/<doc_id>/` 下，重跑不会重新解析。单个文档失败不影响其余文档，结束后的审计报告（`artifacts/ingest-report.json`）逐文档记录状态与统计，失败的原因也在其中。
+
+解析用 MinerU 4.3 的 `basic` 档加 `--ocr-mode txt`（有文本层的 PDF 不跑 OCR，实测约 1.8 页/秒；档位与速度的实测见 `docs/spikes.md`）。解析参数全部显式传入，模型源固定 ModelScope，遥测与版本检查关闭，不调用任何 LLM——入库产物是确定性的，同版本同档位重新解析逐字节相同。
+
+知识库的检索单元是正文块（页眉、页码、目录条目与表格不进全文索引，表格通过行式存储用 `read_table` 读取）。每个块带 span 标识（`doc_id`、物理页码、块号）与其在页文本中的字符区间，引用从区间原文复制，按统一的规范化规则逐字校验。
+
+审计报告字段：逐文档的 `doc_id`、`source_file`、`status`（ok/failed/skipped）、页数与块数等统计（`stats`）、块文本保真率（`fidelity_rate`）与未进文本层的块数（`blocks_without_characters`，扫描页的 OCR 文本不能作引用）、无主字符数（`unclaimed_chars`，表注等）；失败文档另有 `error`。`totals` 汇总 ok/failed/skipped，与入库清单的文档总数一致。
+
 ## 配置
 
 应用配置在 `config/settings.yaml`。环境变量可以覆盖其中的值：前缀是 `PROSPECTUS_QA_`，用 `__` 表示嵌套，例如 `PROSPECTUS_QA_DATASET__DIR` 指定数据集目录，`PROSPECTUS_QA_CONFIG_DIR` 指定配置目录。

@@ -13,3 +13,9 @@ ingest:
   # A path is taken relative to the working directory; a bare name such as
   # "mineru-kit" is looked up on PATH.
   mineru_kit: tools/mineru/.venv/bin/mineru-kit
+  # The knowledge base, the parse cache and the audit report. The directories
+  # are gitignored (artifacts/); the parse cache makes a rerun skip finished
+  # documents without re-parsing them.
+  kb_path: artifacts/kb/kb.sqlite
+  work_dir: artifacts/parse
+  report_path: artifacts/ingest-report.json

@@ -24,6 +24,7 @@ from prospectus_qa.data.manifest import (
     build_manifest,
     find_problems,
 )
+from prospectus_qa.ingest.pipeline import run_ingestion
 from prospectus_qa.ingest.registry import (
     COVER_PAGES,
     REGISTRY_FILENAME,
@@ -150,6 +151,24 @@ def build_management_parser() -> argparse.ArgumentParser:
     registry_build.add_argument(
         "--cover-pages", type=int, default=COVER_PAGES, help=f"default: {COVER_PAGES}"
     )
+
+    ingest = commands.add_parser(
+        "ingest", help="parse the prospectus PDFs and build the knowledge base"
+    )
+    ingest.add_argument("--config-dir", type=Path, help="directory holding settings.yaml (default: config)")
+    ingest_run = ingest.add_subparsers(dest="ingest_command", required=True).add_parser(
+        "run", help="run ingestion; finished documents are skipped on a rerun"
+    )
+    _add_location_args(ingest_run)
+    ingest_run.add_argument(
+        "--docs", help="comma-separated doc ids or unique prefixes for a sample ingest (default: all)"
+    )
+    ingest_run.add_argument("--kb", type=Path, help="default: ingest.kb_path from settings")
+    ingest_run.add_argument("--work-dir", type=Path, help="the parse cache, default: ingest.work_dir from settings")
+    ingest_run.add_argument("--report", type=Path, help="default: ingest.report_path from settings")
+    ingest_run.add_argument(
+        "--force", action="store_true", help="rebuild the knowledge base from scratch instead of resuming"
+    )
     return parser
 
 
@@ -171,6 +190,10 @@ def manage_main(argv: list[str] | None = None) -> int:
             settings = load_settings(config_dir)
             if args.registry_command == "build":
                 return _registry_build(args, config_dir, settings)
+        if args.command == "ingest":
+            settings = load_settings(config_dir)
+            if args.ingest_command == "run":
+                return _ingest_run(args, config_dir, settings)
     except DATA_ERRORS as exc:
         return _fail(exc)
     return 0
@@ -261,6 +284,26 @@ def _registry_build(args: argparse.Namespace, config_dir: Path, settings: Settin
     )
     print("the drafts are not reviewed yet: check config/registry.yaml by hand")
     return 0
+
+
+def _ingest_run(args: argparse.Namespace, config_dir: Path, settings: Settings) -> int:
+    """Run ingestion; the dataset must be present, so ``ensure`` runs first."""
+    ensure_from_settings(settings, config_dir, QA_COMPONENTS, dataset_dir=args.dataset_dir)
+    doc_ids = [part.strip() for part in args.docs.split(",")] if args.docs else None
+    report = run_ingestion(
+        settings,
+        config_dir,
+        doc_ids=doc_ids,
+        dataset_dir=args.dataset_dir,
+        kb_path=args.kb,
+        work_dir=args.work_dir,
+        report_path=args.report,
+        force=args.force,
+    )
+    for line in report.summary_lines():
+        print(line)
+    print(f"report: {args.report or settings.ingest.report_path}")
+    return 0 if report.complete else 1
 
 
 def ensure_from_settings(

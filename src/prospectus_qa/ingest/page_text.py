@@ -401,19 +401,29 @@ def _overlap(
     return max(0.0, width) * max(0.0, height)
 
 
+def _is_quoteable(char: str) -> bool:
+    """Whether a character can take part in a quotation: normalization keeps it.
+
+    Whitespace and the non-text code points (control characters, private-use
+    glyph codes, noncharacters) normalize away, so a range that holds only them
+    cannot back a citation and is not emitted at all.
+    """
+    return bool(normalize_for_match(char))
+
+
 def _ranges(indices: list[int], text: str) -> list[TextRange]:
-    """Merge indices into ranges, bridging the whitespace between characters of one block."""
+    """Merge indices into ranges, bridging the unquotable gap between two characters of one block."""
     ranges: list[list[int]] = []
     for char in indices:
-        if ranges and all(text[gap].isspace() for gap in range(ranges[-1][1], char)):
+        if ranges and all(not _is_quoteable(text[gap]) for gap in range(ranges[-1][1], char)):
             ranges[-1][1] = char + 1
         else:
             ranges.append([char, char + 1])
     trimmed = []
     for start, end in ranges:
-        while start < end and text[start].isspace():
+        while start < end and not _is_quoteable(text[start]):
             start += 1
-        while end > start and text[end - 1].isspace():
+        while end > start and not _is_quoteable(text[end - 1]):
             end -= 1
         if start < end:
             trimmed.append(TextRange(start=start, end=end))

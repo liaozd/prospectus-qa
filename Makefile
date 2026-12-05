@@ -1,4 +1,4 @@
-.PHONY: setup test lint mineru
+.PHONY: setup test lint mineru ingest-sample
 
 # Install the dependencies pinned in uv.lock into .venv.
 setup:
@@ -17,3 +17,9 @@ lint:
 # conflicting versions of the openai package.
 mineru:
 	uv sync --project tools/mineru
+
+# Ingest the sample documents (the task's sample set) into the knowledge base.
+# Finished documents and finished MinerU parses are skipped, so this resumes.
+SAMPLE_DOCS = f5872902,d336d607,54c7b3ab,d6867ff3,11463b65
+ingest-sample:
+	uv run python -m prospectus_qa ingest run --docs $(SAMPLE_DOCS)

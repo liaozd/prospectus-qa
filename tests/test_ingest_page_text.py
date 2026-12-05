@@ -204,6 +204,17 @@ def test_unclaimed_text_far_apart_becomes_separate_blocks() -> None:
     assert [block.bbox.top if block.bbox else None for block in page.blocks] == close((0.23, 0.73))
 
 
+def test_a_block_of_only_non_text_code_points_gets_no_range() -> None:
+    # A symbol-font glyph without a Unicode mapping: nothing to quote, no range.
+    raw = raw_page([(70, "正文"), (55, "\uf0b2")])
+    owner = text_block("\uf0b2", BBox(x0=0.0, top=0.36, x1=0.98, bottom=0.47))
+
+    page = align_page(raw, layout([owner]))
+
+    assert page.blocks[0].ranges == []  # the code point alone quotes nothing
+    assert page.blocks[1].ranges == [TextRange(start=0, end=2)]  # the real text survives as an orphan
+
+
 def test_a_block_whose_text_reads_unlike_its_characters_loses_them() -> None:
     # An OCR fragment of about the same length lying over a real line.
     raw = raw_page(["苏州东微半导体股份有限公司", "招股意向书"])

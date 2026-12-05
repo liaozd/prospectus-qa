@@ -1,0 +1,36 @@
+[project]
+name = "prospectus-qa"
+version = "0.1.0"
+description = "Traceable question answering over Chinese IPO prospectus PDFs, with verbatim citations."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27",
+    "pydantic>=2.9",
+    "pydantic-ai-slim[openai]>=2.78",
+    "pydantic-settings>=2.5",
+    "pypdfium2>=5.13,<6",
+    "python-dotenv>=1.0",
+    "pyyaml>=6.0",
+]
+
+[project.scripts]
+prospectus-qa = "prospectus_qa.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.7",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.30,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

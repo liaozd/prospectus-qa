@@ -1,0 +1,15 @@
+# Application settings. Environment variables override these values using the
+# prefix PROSPECTUS_QA_ and "__" for nesting, for example
+# PROSPECTUS_QA_DATASET__BASE_URL or PROSPECTUS_QA_DATASET__DIR.
+dataset:
+  # Local directory holding the dataset. It is gitignored and materialised on
+  # first use; paths are resolved relative to the working directory.
+  dir: bs_challenge_financial_14b_dataset
+  # Where missing files are downloaded from: one file is fetched from
+  # <base_url>/<path>. Point this at a mirror if the default is unreachable.
+  base_url: https://www.modelscope.cn/datasets/BJQW14B/bs_challenge_financial_14b_dataset/resolve/master
+ingest:
+  # The mineru-kit command of the pinned MinerU environment (make mineru).
+  # A path is taken relative to the working directory; a bare name such as
+  # "mineru-kit" is looked up on PATH.
+  mineru_kit: tools/mineru/.venv/bin/mineru-kit

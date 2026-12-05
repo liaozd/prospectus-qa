@@ -1,0 +1,13 @@
+# Pinned environment for MinerU. It cannot be a dependency of the main project:
+# mineru 4.3 requires openai<3 while pydantic-ai requires openai>=3.50, so the
+# two cannot share one environment. The ingest adapter calls `mineru-kit` from
+# this environment as a separate process; nothing here is imported by the
+# package. Create it with `make mineru`.
+[project]
+name = "prospectus-qa-mineru"
+version = "0.1.0"
+description = "Pinned MinerU environment for prospectus-qa, called through its command line."
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "mineru==4.3.0",
+]

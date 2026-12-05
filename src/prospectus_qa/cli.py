@@ -1,0 +1,297 @@
+"""Command-line interfaces.
+
+``run.py`` is the entry point required by the assignment::
+
+    python run.py --input questions.jsonl --output answers.jsonl
+
+Management commands run as ``python -m prospectus_qa <command>``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from prospectus_qa.config import Settings, load_env_file, load_settings, resolve_config_dir
+from prospectus_qa.data.download import Downloader, DownloadError, HttpDownloader
+from prospectus_qa.data.ensure import DataError, EnsureReport, ensure_data
+from prospectus_qa.data.manifest import (
+    COMPONENT_NAMES,
+    MANIFEST_FILENAME,
+    DatasetManifest,
+    ManifestError,
+    build_manifest,
+    find_problems,
+)
+from prospectus_qa.ingest.registry import (
+    COVER_PAGES,
+    REGISTRY_FILENAME,
+    draft_from_dataset,
+    load_registry,
+    merge_draft,
+    save_registry,
+)
+
+# Everything a command reports as one readable error line instead of a traceback.
+DATA_ERRORS = (ManifestError, DataError, DownloadError)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the parser for the assignment entry point."""
+    parser = argparse.ArgumentParser(
+        prog="run.py",
+        description=(
+            "Answer prospectus questions with verbatim citations; "
+            "reads questions as JSONL and writes one answer object per line."
+        ),
+    )
+    parser.add_argument(
+        "--input",
+        required=True,
+        help="input JSONL with one {question_id, question} object per line",
+    )
+    parser.add_argument(
+        "--output",
+        required=True,
+        help="output JSONL with one answer object per input line, in the same order",
+    )
+    parser.add_argument(
+        "--profile",
+        help="override the active model profile in config/models.yaml",
+    )
+    return parser
+
+
+# The QA pipeline answers from the knowledge base, which is built from the PDFs,
+# so it needs only this component of the dataset.
+QA_COMPONENTS = ["docs"]
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the QA pipeline. Entry point for ``run.py`` and the ``prospectus-qa`` script."""
+    build_parser().parse_args(argv)
+    load_env_file()
+    config_dir = resolve_config_dir()
+    try:
+        ensure_from_settings(load_settings(config_dir), config_dir, QA_COMPONENTS)
+    except DATA_ERRORS as exc:
+        return _fail(exc)
+    print(
+        "The QA pipeline is not implemented yet (see openspec/changes/p0-traceable-qa/tasks.md).",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def _fail(exc: Exception) -> int:
+    """Report a data error on one line and return the exit code."""
+    message = f"error: {exc}"
+    if isinstance(exc, DownloadError):
+        message += (
+            "\ncheck the network or the download source (--base-url); "
+            "unfinished downloads are kept as .part files and resumed on the next run"
+        )
+    print(message, file=sys.stderr)
+    return 1
+
+
+def make_downloader() -> Downloader:
+    """The downloader used by the command line; replaced with a fake in tests."""
+    return HttpDownloader()
+
+
+def build_management_parser() -> argparse.ArgumentParser:
+    """Build the parser for ``python -m prospectus_qa``."""
+    parser = argparse.ArgumentParser(
+        prog="python -m prospectus_qa",
+        description="Management commands for prospectus-qa.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    data = commands.add_parser("data", help="dataset manifest, integrity checks and download")
+    data.add_argument("--config-dir", type=Path, help="directory holding settings.yaml (default: config)")
+    data_commands = data.add_subparsers(dest="data_command", required=True)
+
+    build = data_commands.add_parser(
+        "manifest-build", help="scan a complete, trusted dataset directory and write the manifest"
+    )
+    _add_location_args(build)
+    build.add_argument("-o", "--output", type=Path, help=f"default: <config-dir>/{MANIFEST_FILENAME}")
+
+    verify = data_commands.add_parser("verify", help="check local files against the manifest")
+    _add_location_args(verify, components=True)
+
+    ensure = data_commands.add_parser(
+        "ensure", help="download whatever is missing, then verify; nothing is re-fetched when complete"
+    )
+    _add_location_args(ensure, components=True)
+    ensure.add_argument("--base-url", help="default: dataset.base_url from settings")
+    ensure.add_argument(
+        "--repair",
+        action="store_true",
+        help="also re-download files that exist but differ from the manifest",
+    )
+
+    registry = commands.add_parser(
+        "registry",
+        help="the document registry: issuer names and document types, reviewable in the repo",
+    )
+    registry.add_argument("--config-dir", type=Path, help="directory holding settings.yaml (default: config)")
+    registry_commands = registry.add_subparsers(dest="registry_command", required=True)
+    registry_build = registry_commands.add_parser(
+        "build",
+        help="draft registry entries from the text layer of the first pages of every PDF",
+    )
+    registry_build.add_argument("--dataset-dir", type=Path, help="default: dataset.dir from settings")
+    registry_build.add_argument(
+        "-o", "--output", type=Path, help=f"default: <config-dir>/{REGISTRY_FILENAME}"
+    )
+    registry_build.add_argument(
+        "--cover-pages", type=int, default=COVER_PAGES, help=f"default: {COVER_PAGES}"
+    )
+    return parser
+
+
+def manage_main(argv: list[str] | None = None) -> int:
+    """Entry point for ``python -m prospectus_qa``."""
+    args = build_management_parser().parse_args(argv)
+    load_env_file()
+    config_dir = resolve_config_dir(args.config_dir)
+    try:
+        if args.command == "data":
+            settings = load_settings(config_dir)
+            if args.data_command == "manifest-build":
+                return _manifest_build(args, config_dir, settings)
+            if args.data_command == "verify":
+                return _verify(args, config_dir, settings)
+            if args.data_command == "ensure":
+                return _ensure(args, config_dir, settings)
+        if args.command == "registry":
+            settings = load_settings(config_dir)
+            if args.registry_command == "build":
+                return _registry_build(args, config_dir, settings)
+    except DATA_ERRORS as exc:
+        return _fail(exc)
+    return 0
+
+
+def _add_location_args(parser: argparse.ArgumentParser, *, components: bool = False) -> None:
+    parser.add_argument("--dataset-dir", type=Path, help="default: dataset.dir from settings")
+    parser.add_argument("--manifest", type=Path, help=f"default: <config-dir>/{MANIFEST_FILENAME}")
+    if components:
+        parser.add_argument(
+            "--components",
+            help=f"comma-separated subset of {', '.join(COMPONENT_NAMES)} (default: all)",
+        )
+
+
+def _open(args: argparse.Namespace, config_dir: Path, settings: Settings) -> tuple[DatasetManifest, Path, list[str]]:
+    """Resolve the manifest, dataset directory and component list from arguments and settings."""
+    manifest = DatasetManifest.load(args.manifest or config_dir / MANIFEST_FILENAME)
+    dataset_dir = args.dataset_dir or settings.dataset.dir
+    components = _parse_components(args.components)
+    for name in components:
+        manifest.component(name)  # fail early on an unknown name
+    return manifest, dataset_dir, components
+
+
+def _manifest_build(args: argparse.Namespace, config_dir: Path, settings: Settings) -> int:
+    manifest = build_manifest(args.dataset_dir or settings.dataset.dir)
+    output = args.output or config_dir / MANIFEST_FILENAME
+    manifest.dump(output)
+    for name in sorted(manifest.components):
+        component = manifest.components[name]
+        print(f"{name}: {len(component.files)} files, {component.total_size / 1_000_000:.1f} MB")
+    print(f"wrote {output}")
+    return 0
+
+
+def _verify(args: argparse.Namespace, config_dir: Path, settings: Settings) -> int:
+    manifest, dataset_dir, components = _open(args, config_dir, settings)
+    problems = find_problems(manifest, dataset_dir, components)
+    if problems:
+        for problem in problems:
+            print(f"{problem.kind}: [{problem.component}] {problem.path} ({problem.detail})")
+        print(f"{len(problems)} file(s) do not match the manifest in {dataset_dir}", file=sys.stderr)
+        return 1
+    print(f"OK: {len(manifest.select(components))} file(s) match the manifest in {dataset_dir}")
+    return 0
+
+
+def _ensure(args: argparse.Namespace, config_dir: Path, settings: Settings) -> int:
+    components = _parse_components(args.components)
+    report = ensure_from_settings(
+        settings,
+        config_dir,
+        components,
+        dataset_dir=args.dataset_dir,
+        manifest_path=args.manifest,
+        base_url=args.base_url,
+        repair=args.repair,
+    )
+    where = args.dataset_dir or settings.dataset.dir
+    if report.downloaded:
+        print(
+            f"OK: downloaded {len(report.downloaded)} file(s), "
+            f"{report.checked} already present, in {where}"
+        )
+    else:
+        print(f"OK: {report.checked} file(s) already match the manifest in {where}")
+    return 0
+
+
+def _registry_build(args: argparse.Namespace, config_dir: Path, settings: Settings) -> int:
+    """Draft registry entries from the cover pages; reviewed entries are kept."""
+    ensure_from_settings(settings, config_dir, QA_COMPONENTS, dataset_dir=args.dataset_dir)
+    pdf_dir = (args.dataset_dir or settings.dataset.dir) / "pdf"
+    if not pdf_dir.is_dir():
+        raise ManifestError(f"no pdf directory under {pdf_dir.parent}")
+    draft = draft_from_dataset(pdf_dir, cover_pages=args.cover_pages)
+    output = args.output or config_dir / REGISTRY_FILENAME
+    existing = [] if not output.exists() else load_registry(output).entries
+    merged = merge_draft(draft, existing)
+    save_registry(merged, output)
+    reviewed = sum(entry.reviewed for entry in merged)
+    with_type = sum(1 for entry in merged if entry.doc_type)
+    print(
+        f"{len(draft)} PDF(s) read on their first {args.cover_pages} page(s); "
+        f"wrote {len(merged)} entries to {output} "
+        f"({with_type} with a document type, {reviewed} reviewed)"
+    )
+    print("the drafts are not reviewed yet: check config/registry.yaml by hand")
+    return 0
+
+
+def ensure_from_settings(
+    settings: Settings,
+    config_dir: Path,
+    components: list[str],
+    *,
+    dataset_dir: Path | None = None,
+    manifest_path: Path | None = None,
+    base_url: str | None = None,
+    repair: bool = False,
+) -> EnsureReport:
+    """Make ``components`` of the dataset satisfy the manifest, downloading what is missing."""
+    manifest = DatasetManifest.load(manifest_path or config_dir / MANIFEST_FILENAME)
+    for name in components:
+        manifest.component(name)  # fail early on an unknown name
+    return ensure_data(
+        manifest,
+        dataset_dir or settings.dataset.dir,
+        components,
+        downloader=make_downloader(),
+        base_url=base_url or settings.dataset.base_url,
+        repair=repair,
+        log=lambda message: print(message, file=sys.stderr),
+    )
+
+
+def _parse_components(value: str | None) -> list[str]:
+    if not value:
+        return list(COMPONENT_NAMES)
+    names = [name.strip() for name in value.split(",") if name.strip()]
+    if not names:
+        raise ManifestError("no dataset component given")
+    return names

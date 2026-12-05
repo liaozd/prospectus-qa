@@ -1,0 +1,47 @@
+# Model access profiles. Every backend speaks the OpenAI-compatible API, so the
+# same code runs against the hosted service during development and the local
+# server on the target machine. Credentials are never written here: an endpoint
+# only names the environment variable (in the gitignored .env) that holds its key.
+#
+# Override the active profile with PROSPECTUS_QA_LLM_PROFILE or run.py --profile.
+active_profile: dashscope
+
+# Deterministic decoding: no sampling, a fixed seed where the backend accepts one.
+decode:
+  temperature: 0.0
+  seed: 42
+
+profiles:
+  # Hosted service, for development on a machine without a GPU.
+  dashscope:
+    kind: hosted
+    chat:
+      base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+      api_key_env: DASHSCOPE_API_KEY
+      # An open-weight model (Qwen/Qwen4-35B-A3B, Apache-2.0) that is also hosted
+      # here, so the same weights can be self-deployed. See docs/spikes.md.
+      model: qwen4-35b-a3b
+      # Thinking mode stays off inside agent loops: it inflates latency and
+      # output tokens, which are reported per question.
+      extra_body:
+        enable_thinking: false
+    # Embeddings always come from an open-weight model run locally.
+    embed:
+      base_url: http://127.0.0.1:8001/v1
+      model: BAAI/bge-m3
+
+  # Target machine: a single RTX 4060 Ti 16GB, no external network needed.
+  local:
+    kind: local
+    chat:
+      base_url: http://127.0.0.1:8000/v1
+      model: Qwen/Qwen3-14B-AWQ
+      extra_body:
+        chat_template_kwargs:
+          enable_thinking: false
+    embed:
+      base_url: http://127.0.0.1:8001/v1
+      model: BAAI/bge-m3
+
+# Optional model per role; roles not listed use the profile's chat model.
+roles: {}

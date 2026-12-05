@@ -1,0 +1,22 @@
+# Secrets: never commit. Config files reference credential names only.
+.env
+.env.*
+!.env.example
+
+# Dataset (~2.9 GB) and generated artifacts
+bs_challenge_financial_14b_dataset/
+artifacts/
+
+# IDE
+.idea/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+/bs_challenge_financial_14b_dataset/

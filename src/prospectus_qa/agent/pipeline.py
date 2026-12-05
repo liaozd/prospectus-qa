@@ -159,6 +159,9 @@ class QuestionTrace:
     specialist: dict = field(default_factory=dict)
     sql: dict = field(default_factory=dict)
     """The database leg (P1): the specialist's steps, the final query, emptiness."""
+    checks: list[dict] = field(default_factory=list)
+    """The deterministic discipline checks (multi-basis, list completeness):
+    what they demanded and whether the rework satisfied them."""
     evidence_spans: list[str] = field(default_factory=list)
     draft: dict = field(default_factory=dict)
     gate: dict = field(default_factory=dict)
@@ -615,6 +618,10 @@ async def _draft_answer(
     doc_mode = deps is not None
     prompt = _answerer_prompt(question, evidence_pack, sql_deps)
     verifier_reason = ""
+    rework_note = ""
+    """A deterministic check's complaint, carried into the rework prompt."""
+    deterministic_failure = ""
+    """The same complaint after the rework failed it again: the draft gives up."""
     gate_outcome: GateOutcome | None = None
     draft: Draft | None = None
     draft_notes: dict = {}
@@ -635,7 +642,8 @@ async def _draft_answer(
         return await roles.verifier.run(text, usage_limits=_UsageMeter(meter=meter), model_settings=model_settings)
 
     for _attempt in range(2):
-        suffix = f"\n\n上一稿被校验驳回：{verifier_reason}\n{_REDRAFT_RULES}" if verifier_reason else ""
+        notes = "；".join(note for note in (verifier_reason, rework_note) if note)
+        suffix = f"\n\n上一稿被驳回：{notes}\n{_REDRAFT_RULES}" if notes else ""
         try:
             draft_result = await _call(question_id, "answerer", partial(answerer_call, prompt + suffix), usage)
         except UsageLimitExceeded:
@@ -665,7 +673,8 @@ async def _draft_answer(
         if not doc_mode and draft.answer_type == "refusal":
             break  # the sql route's own refusal stands; the query is its proof
 
-        if doc_mode:
+        failure = _draft_discipline_failure(draft)
+        if failure is None and doc_mode:
             gate_outcome = apply_gate(kb, deps.evidence, draft.cited_spans)
             trace.gate = {
                 "kept": gate_outcome.kept,
@@ -674,6 +683,18 @@ async def _draft_answer(
             }
             if gate_outcome.empty:
                 break  # nothing survives the gate; no point asking the verifier
+            failure = _multi_basis_failure(question, deps.evidence, gate_outcome) or _list_completeness_failure(
+                draft, deps.evidence, gate_outcome
+            )
+        if failure is not None:
+            if rework_note:
+                # the rework already had its one shot at this: give up honestly
+                deterministic_failure = failure
+                trace.checks.append({"check": "deterministic", "action": "refuse", "detail": failure[:200]})
+                break
+            rework_note = failure
+            trace.checks.append({"check": "deterministic", "action": "rework", "detail": failure[:200]})
+            continue  # straight back to the answerer; no verifier round needed
 
         verifier_prompt = (
             _verifier_prompt(question, draft, gate_outcome.citations)
@@ -693,7 +714,16 @@ async def _draft_answer(
     if draft_stopped:
         trace.draft = {"stopped": f"the answerer exceeded its {ANSWERER_STEP_LIMIT} requests"}
         return _refusal(question_id, "作答阶段超出请求预算，未能完成回答。", route=route)
-    answer = _finalize(question_id, draft, gate_outcome, verification_log, usage, route=route, sql_deps=sql_deps)
+    answer = _finalize(
+        question_id,
+        draft,
+        gate_outcome,
+        verification_log,
+        usage,
+        route=route,
+        sql_deps=sql_deps,
+        deterministic_failure=deterministic_failure,
+    )
     trace.draft = (draft.model_dump() | draft_notes) if draft else {}
     return answer
 
@@ -738,6 +768,7 @@ def _finalize(
     usage: dict,
     route: str = "doc",
     sql_deps: SqlDeps | None = None,
+    deterministic_failure: str = "",
 ) -> Answer:
     """The answer as it leaves the pipeline, route and provenance attached.
 
@@ -751,6 +782,13 @@ def _finalize(
     if route == "sql":
         if draft is not None and draft.answer_type == "refusal":
             return _refusal(question_id, draft.answer, route="sql", sql=sql_text)
+        if deterministic_failure:
+            return _refusal(
+                question_id,
+                f"答案经返工仍未满足输出纪律（{deterministic_failure[:100]}），为避免误导拒绝作答。",
+                route="sql",
+                sql=sql_text,
+            )
         if verification_log and not last["supported"]:
             return _refusal(
                 question_id,
@@ -772,6 +810,13 @@ def _finalize(
             tokens={"input": usage.get("input", 0), "output": usage.get("output", 0)},
         )
     hybrid_sql = sql_text if route == "hybrid" else None
+    if deterministic_failure:
+        return _refusal(
+            question_id,
+            f"答案经返工仍未满足输出纪律（{deterministic_failure[:100]}），为避免误导拒绝作答。",
+            route=route,
+            sql=hybrid_sql,
+        )
     if gate is None or gate.empty:
         return _refusal(question_id, "证据在引用校验后全部被剔除，无法给出可溯源的回答。", route=route, sql=hybrid_sql)
     if verification_log and not last["supported"]:
@@ -799,16 +844,37 @@ def _finalize(
     )
 
 
+_SCHEMA_UNITS = ("元", "万元", "亿元", "%", "股")
+
+
 def _schema_unit(unit: str | None) -> str | None:
-    """Fold units the output schema does not know into ones it does."""
+    """Fold units the output schema does not know into ones it does — or to
+    none: a count has no unit, and an empty string is not one either."""
     if unit == "万股":
         return "股"
+    if unit not in _SCHEMA_UNITS:
+        return None
     return unit
 
 
 UNPACKED_KINDS = frozenset({"header", "page_number"})
 """Blocks that never carry an answer: page headers and page numbers are read
 along with their page but do not go into the evidence pack."""
+
+_MULTI_BASIS_METRICS = (
+    "营业收入",
+    "净利润",
+    "总资产",
+    "资产总计",
+    "股东权益",
+    "所有者权益",
+    "利润总额",
+    "归属于母公司",
+)
+"""Report subjects a prospectus discloses under both bases — the questions
+where a single-basis answer hides half the picture (P1's 多口径)."""
+_STATEMENT_MARKS = ("利润表", "资产负债表", "现金流量表", "财务报表")
+_HEADING_KIND = "title"
 
 
 def _evidence_for(report: SpecialistReport, deps: SpecialistDeps) -> list[dict]:
@@ -861,6 +927,109 @@ def _short_span(span: str) -> str:
     """
     page_no, block_no = span.rsplit(":", 2)[1:]
     return f"{page_no}:{block_no}"
+
+
+def _draft_discipline_failure(draft: Draft) -> str | None:
+    """The structured-field discipline the draft itself breaks, if any.
+
+    The schema's per-type rules, told to the answerer as a rework demand: a
+    list lives in ``items``, never in the answer text; a number lives in
+    ``number``. Reading them out of the answer prose would be pattern-matching
+    the model's output — asking for the structured field is not.
+    """
+    if draft.answer_type == "number" and draft.number is None:
+        return "answer_type 是 number 却没有填 number 字段——把数值填进 number 与 unit（单位取 元/万元/亿元/%/股，无合适单位留空），或改用别的 answer_type。"
+    if draft.answer_type == "list" and not draft.items:
+        return (
+            "answer_type 是 list 却没有填 items 字段——把每个条目放进 items（每项一个字符串，不要写成 answer 文本里的列表），"
+            "或改用 text。"
+        )
+    if draft.answer_type == "refusal" and draft.number is not None:
+        return "refusal 不能带 number 字段。"
+    return None
+
+
+def _multi_basis_failure(
+    question: str, evidence: dict[str, EvidenceEntry], gate: GateOutcome
+) -> str | None:
+    """The basis a report-metric answer's citations miss, or None.
+
+    Fires only when the question asks a both-bases report subject AND the
+    evidence actually carries both bases (each in its own section headings):
+    with one basis read, a single-value answer is allowed — that is a fact
+    about what the document offered, not a defect. The comparison is over the
+    citations' section chains, never over the answer text.
+    """
+    normalized = normalize_for_match(question)
+    if not any(metric in normalized for metric in _MULTI_BASIS_METRICS):
+        return None
+
+    def is_parent(entry: EvidenceEntry) -> bool:
+        return "母公司" in (entry.section or "")
+
+    def is_consolidated(entry: EvidenceEntry) -> bool:
+        section = entry.section or ""
+        return "母公司" not in section and any(mark in section for mark in _STATEMENT_MARKS)
+
+    parent = [entry for entry in evidence.values() if is_parent(entry)]
+    consolidated = [entry for entry in evidence.values() if is_consolidated(entry)]
+    if not parent or not consolidated:
+        return None
+    cited = [evidence[span] for span in gate.kept if span in evidence]
+    missing: list[str] = []
+    if consolidated and not any(is_consolidated(entry) for entry in cited):
+        missing.append("合并口径")
+    if parent and not any(is_parent(entry) for entry in cited):
+        missing.append("母公司口径")
+    if not missing:
+        return None
+    return (
+        f"答案的引用只覆盖{'与'.join(missing)}，而证据中合并与母公司两种口径都有——"
+        "请分别给出两种口径的数值，各配各自口径的引用（合并口径作为 number）。"
+    )
+
+
+def _list_completeness_failure(
+    draft: Draft, evidence: dict[str, EvidenceEntry], gate: GateOutcome
+) -> str | None:
+    """The sibling headings a list answer left out, or None.
+
+    Fires when the draft is a pure enumeration: every item is the verbatim
+    text of a cited heading, and headings cited from one level (the same
+    section chain) are compared against every heading the evidence holds at
+    that level. A deeper or shallower level is a different chain, so asking
+    for second-level categories is never penalized over third-level titles.
+    """
+    if draft.answer_type != "list" or not draft.items:
+        return None
+    cited = [evidence[span] for span in gate.kept if span in evidence]
+    if not cited or any(entry.kind != _HEADING_KIND for entry in cited):
+        return None
+    items = {normalize_for_match(item) for item in draft.items}
+    if any(normalize_for_match(entry.text) not in items for entry in cited):
+        return None  # an item is not the cited heading verbatim: not an enumeration of this tree
+    pool: dict[str, dict[str, EvidenceEntry]] = {}
+    for entry in evidence.values():
+        if entry.kind == _HEADING_KIND:
+            pool.setdefault(entry.section or "", {})[entry.span] = entry
+    complaints: list[str] = []
+    for section, headings in pool.items():
+        cited_here = [entry for entry in cited if (entry.section or "") == section]
+        if not cited_here or len(cited_here) >= len(headings):
+            continue  # untouched or complete at this level
+        missing = [
+            entry.text
+            for entry in headings.values()
+            if normalize_for_match(entry.text) not in items
+        ]
+        if missing:
+            label = section.split("›")[-1].strip() if section else "该章节"
+            complaints.append(
+                f"「{label}」下共 {len(headings)} 条，草稿列出 {len(cited_here)} 条，缺：{'、'.join(missing[:4])}"
+            )
+    if not complaints:
+        return None
+    return "列表可能不完整——" + "；".join(complaints) + "。请补全该层级的全部条目并各配引用；证据确实不足时改用 refusal。"
 
 
 def _entry_lines(entry: dict, previous_section: str | None) -> list[str]:
@@ -930,7 +1099,8 @@ def _answerer_prompt(question: str, evidence: list[dict], sql_deps: SqlDeps | No
         "问题若问多个数值，把最主要的写入 number/unit，其余写进 answer；"
         "答案是若干条目的枚举用 list；答案是一段说明而不是数值时才用 text；证据不支持作答时用 refusal。"
         "answer 用中文直接回答所问，不要展开与问题无关的细节；"
-        "财务数据若证据里同时有合并与母公司两种口径（看「所在章节」），在 answer 中分别写明两种口径的数值，以合并口径作为 number/unit；\n"
+        "财务数据若证据里同时有合并与母公司两种口径（看「所在章节」），在 answer 中分别写明两种口径的数值，以合并口径作为 number/unit；"
+        "证据里只有一种口径时，answer 中注明该口径（如「合并口径」）；\n"
         "2. 列表题把每项放入 items，每项直接取证据中的原文条目（如章节标题），不改写、不补充描述；条目数由代码统计，不要为此调用 calc；\n"
         "3. 引用必须覆盖答案：answer 和 items 里出现的每个数字、每个事实，都要能在某条引用原文里找到。"
         "cited_spans 只能引用上面列出的 span，原样填写，不加括号或引号；每个 span 都必须给 quote，"
@@ -950,7 +1120,8 @@ def _sql_rules(sql_deps: SqlDeps) -> str:
         "\n\n数据库查询（本题数据库侧的证据，数值以这里为准）：\n"
         + _sql_block_text(sql_deps)
         + "\n数据库侧不引用文档：cited_spans 留空（溯源在 sql 字段，由代码填写）；"
-        "value 的数值取自查询结果，answer 中写明数值的口径（如交易日、报告类型）。"
+        "value 的数值取自查询结果，answer 中写明数值的口径（如交易日、报告期）；"
+        "查询结果含多种口径（如 中信行业分类 与 申万行业分类 两行）时，answer 必须分别写出两种口径的数值。"
     )
 
 
@@ -975,7 +1146,8 @@ def _sql_verifier_prompt(question: str, draft: Draft, sql_deps: SqlDeps) -> str:
         "数据库查询与结果：\n" + _sql_block_text(sql_deps) + "\n\n"
         "仅依据以上信息判断草稿是否被查询结果支持、数值与单位是否一致。"
         "草稿中的数值若能由查询结果中的数字直接推算（四则运算，或增长率=（本期-上期）/上期），且推算正确，视为支持。"
-        "查询结果不含所问信息时视为不支持。"
+        "查询结果含多种口径（如 中信行业分类 与 申万行业分类 两行）时，草稿必须分别给出两种口径的数值，"
+        "只给其中一种即视为不支持；查询结果不含所问信息时也视为不支持。"
         "输出 JSON：supported（true/false）与 reason。不要使用其他知识。"
     )
 

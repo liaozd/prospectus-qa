@@ -31,7 +31,7 @@ from prospectus_qa.agent.pipeline import QuestionTrace, answer_question
 from prospectus_qa.agent.roles import Draft, Roles, SpecialistReport, Verification
 from prospectus_qa.agent.router import RouteVerdict
 from prospectus_qa.agent.schema import check_discipline
-from prospectus_qa.agent.sql import SqlSpecialistReport, register_sql_tools
+from prospectus_qa.agent.sql import SqlDeps, SqlSpecialistReport, register_sql_tools
 from prospectus_qa.ingest import Registry, RegistryEntry
 
 USAGE = {"input_tokens": 100, "output_tokens": 10}
@@ -385,3 +385,206 @@ class TestHybridRoute:
         assert len(answer.citations) == 1
         assert answer.sql == "SELECT 10.0 AS 收盘价"
         check_discipline(answer)
+
+
+class TestMultiBasisPrompts:
+    def test_specialist_prompt_carries_the_two_standard_rule(self) -> None:
+        from prospectus_qa.agent.pipeline import _sql_specialist_prompt
+        from prospectus_qa.agent.sql import QUERY_FACTS
+
+        assert "两种都要查" in QUERY_FACTS
+        assert "最近的一期" in QUERY_FACTS
+        prompt = _sql_specialist_prompt("某股票的一级行业是什么", "")
+        assert "中信行业分类" in prompt and "申万行业分类" in prompt
+
+    def test_sql_verifier_prompt_demands_both_bases(self) -> None:
+        from prospectus_qa.agent.pipeline import _sql_verifier_prompt
+
+        deps = SqlDeps(db_path=Path("x.db"), sql="SELECT 1")
+        prompt = _sql_verifier_prompt("某股票的一级行业是什么", Draft(answer="电子", answer_type="number"), deps)
+        assert "两种口径" in prompt and "不支持" in prompt
+
+    def test_a_two_standard_answer_is_reworked_until_both_bases_show(
+        self, dataset_db: Path, registry: Registry
+    ) -> None:
+        zhongxin_only = {
+            "answer": "该股票归入中信行业分类下的电子行业。",
+            "answer_type": "text",
+            "number": None,
+            "unit": None,
+            "items": [],
+            "cited_spans": [],
+            "confidence": 0.8,
+        }
+        both = {
+            "answer": "中信行业分类下为电子行业，申万行业分类下亦为电子行业。",
+            "answer_type": "text",
+            "number": None,
+            "unit": None,
+            "items": [],
+            "cited_spans": [],
+            "confidence": 0.8,
+        }
+        roles = _roles(
+            sql_script=[
+                {
+                    "__tool__": (
+                        "run_sql_tool",
+                        {
+                            "query": "SELECT '中信行业分类' AS 行业划分标准, '电子' AS 一级行业名称 "
+                            "UNION ALL SELECT '申万行业分类', '电子'"
+                        },
+                    )
+                },
+                {
+                    "found": True,
+                    "sql": "SELECT 行业划分标准, 一级行业名称 FROM A股公司行业划分表",
+                    "notes": "两种标准各一行",
+                },
+            ],
+            answerer_script=[zhongxin_only, both],
+            verifier_script=[UNSUPPORTED, SUPPORTED],
+        )
+        answer = asyncio.run(
+            _ask("股票002244的一级行业是什么", roles, registry, dataset_db, _resolver([BINHAI]))
+        )
+        assert answer.route == "sql"
+        assert answer.answer_type == "text"
+        assert "申万行业分类" in answer.answer
+        assert answer.sql is not None
+        check_discipline(answer)
+
+
+class TestRealDatabase:
+    """Task 7.3: a whole QA round on the real dataset never writes to it."""
+
+    REAL_DB = Path("bs_challenge_financial_14b_dataset/dataset/博金杯比赛数据.db")
+
+    def test_a_whole_round_leaves_the_source_database_untouched(
+        self, tmp_path: Path, registry: Registry
+    ) -> None:
+        if not self.REAL_DB.exists():
+            pytest.skip("the real dataset is not present")
+        import hashlib
+
+        def digest() -> str:
+            return hashlib.sha256(self.REAL_DB.read_bytes()).hexdigest()
+
+        before = digest()
+        from prospectus_qa.agent.linking import derive_ground_tables
+
+        # the real derivation over 956k holdings rows, as a run would do it
+        resolver = EntityResolver(derive_ground_tables(self.REAL_DB))
+        roles = _roles(
+            sql_script=[
+                {
+                    "__tool__": (
+                        "run_sql_tool",
+                        {"query": 'SELECT 行业划分标准, 一级行业名称 FROM A股公司行业划分表 WHERE 股票代码=\'300672\' AND 交易日期=\'20211231\''},
+                    )
+                },
+                {"found": True, "sql": "SELECT 行业划分标准, 一级行业名称 FROM A股公司行业划分表 WHERE 股票代码='300672'", "notes": "两种标准各一行"},
+            ],
+            answerer_script=[{
+                "answer": "中信行业分类下为电力及公用事业，申万行业分类下为公用事业。",
+                "answer_type": "text",
+                "number": None,
+                "unit": None,
+                "items": [],
+                "cited_spans": [],
+                "confidence": 0.8,
+            }],
+            verifier_script=[SUPPORTED],
+        )
+        question = "股票300672在20211231属于哪些一级行业？"
+        answer = asyncio.run(_ask(question, roles, registry, self.REAL_DB, resolver))
+        assert answer.route == "sql"
+        assert answer.answer_type == "text"
+        check_discipline(answer)
+        assert digest() == before
+
+
+class TestDraftDiscipline:
+    def test_an_empty_unit_folds_to_none_instead_of_crashing(
+        self, dataset_db: Path, registry: Registry
+    ) -> None:
+        roles = _roles(
+            sql_script=[
+                {"__tool__": ("run_sql_tool", {"query": 'SELECT count(*) AS 交易日数 FROM "基金股票持仓明细"'})},
+                {"found": True, "sql": 'SELECT count(*) AS 交易日数 FROM "基金股票持仓明细"', "notes": "3"},
+            ],
+            answerer_script=[{
+                "answer": "2021年共有 243 个交易日。",
+                "answer_type": "number",
+                "number": 243.0,
+                "unit": "",  # the model filed an empty string: fold, never crash
+                "items": [],
+                "cited_spans": [],
+                "confidence": 0.8,
+            }],
+            verifier_script=[SUPPORTED],
+        )
+        answer = asyncio.run(
+            _ask("股票002244在2021年全年总共有多少个交易日", roles, registry, dataset_db, _resolver([BINHAI]))
+        )
+        assert answer.answer_type == "number"
+        assert answer.value.number == 243.0
+        assert answer.value.unit is None
+        check_discipline(answer)
+
+    def test_a_list_draft_without_items_is_reworked_to_fill_them(
+        self, dataset_db: Path, registry: Registry
+    ) -> None:
+        broken = {
+            "answer": '["中信行业分类：电力及公用事业", "申万行业分类：公用事业"]',
+            "answer_type": "list",
+            "number": None,
+            "unit": None,
+            "items": [],  # the list lives in the answer text: the check demands the field
+            "cited_spans": [],
+            "confidence": 0.8,
+        }
+        fixed = dict(broken, answer="中信行业分类：电力及公用事业；申万行业分类：公用事业。",
+                     items=["中信行业分类：电力及公用事业", "申万行业分类：公用事业"])
+        roles = _roles(
+            sql_script=[
+                {"__tool__": ("run_sql_tool", {"query": "SELECT 1"})},
+                {"found": True, "sql": "SELECT 1", "notes": ""},
+            ],
+            answerer_script=[broken, fixed],
+            verifier_script=[SUPPORTED],
+        )
+        trace = QuestionTrace(question_id="q1")
+        answer = asyncio.run(
+            _ask("股票002244属于哪些一级行业", roles, registry, dataset_db, _resolver([BINHAI]), trace)
+        )
+        assert answer.answer_type == "list"
+        assert len(answer.items) == 2
+        assert trace.checks and trace.checks[0]["action"] == "rework"
+        assert "items" in trace.checks[0]["detail"]
+
+    def test_a_rework_that_still_breaks_the_discipline_refuses(
+        self, dataset_db: Path, registry: Registry
+    ) -> None:
+        broken = {
+            "answer": '["甲", "乙"]',
+            "answer_type": "list",
+            "number": None,
+            "unit": None,
+            "items": [],
+            "cited_spans": [],
+            "confidence": 0.8,
+        }
+        roles = _roles(
+            sql_script=[
+                {"__tool__": ("run_sql_tool", {"query": "SELECT 1"})},
+                {"found": True, "sql": "SELECT 1", "notes": ""},
+            ],
+            answerer_script=[broken, broken],
+            verifier_script=[SUPPORTED],
+        )
+        answer = asyncio.run(
+            _ask("股票002244属于哪些一级行业", roles, registry, dataset_db, _resolver([BINHAI]))
+        )
+        assert answer.answer_type == "refusal"
+        assert "仍未满足输出纪律" in answer.answer

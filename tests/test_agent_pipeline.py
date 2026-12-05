@@ -597,29 +597,33 @@ def test_the_pack_skips_headers_and_does_not_repeat_a_section(outline_kb) -> Non
 
 def test_a_list_of_headings_is_an_answer_with_citations(outline_kb, registry) -> None:
     # list_section hands back every heading of a section with the block it was
-    # cut from, so "what are the risk categories" is answered by citing headings.
-    consolidated, parent = "一、发行人最近三年主要财务报表", "（二）母公司财务报表"
+    # cut from, so "what are the statement categories" is answered by citing
+    # headings — all of them, since the completeness check compares siblings.
+    consolidated, parent = "（一）合并财务报表", "（二）母公司财务报表"
+    income, balance = "合并利润表", "资产负债表"
+    all_titles = [consolidated, income, parent, balance]
+    spans = [f"{DOCS}:1:2", f"{DOCS}:1:3", f"{DOCS}:2:0", f"{DOCS}:2:1"]
     roles = Roles(
         specialist=scripted_specialist([
             {"__tool__": ("find_section_tool", {"title": "财务会计信息"})},
             {"__tool__": ("list_section_tool", {"section_no": 1})},
-            {"found": True, "notes": "标题清单", "key_spans": [f"{DOCS}:1:1", f"{DOCS}:2:0"]},
+            {"found": True, "notes": "标题清单", "key_spans": spans},
         ]),
         answerer=scripted_other(
             Draft,
-            [draft_spec(answer_text="财务报表分两种。", answer_type="list", number=None, unit=None,
-                        spans=[f"{DOCS}:1:1", f"{DOCS}:2:0"], quotes={f"{DOCS}:1:1": consolidated, f"{DOCS}:2:0": parent},
-                        items=[consolidated, parent])],
+            [draft_spec(answer_text="财务报表的类别如下。", answer_type="list", number=None, unit=None,
+                        spans=spans, quotes=dict(zip(spans, all_titles)),
+                        items=all_titles)],
         ),
         verifier=scripted_other(Verification, [{"supported": True, "reason": ""}]),
         settings=None,
     )
 
-    answer = run(outline_kb, registry, roles, "列出苏州东微半导体财务报表的类别。")
+    answer = run(outline_kb, registry, roles, "列出苏州东微半导体财务报表的全部类别。")
 
     assert answer.answer_type == "list"
-    assert answer.items == [consolidated, parent]
-    assert [citation.quote for citation in answer.citations] == [consolidated, parent]
+    assert answer.items == all_titles
+    assert [citation.quote for citation in answer.citations] == all_titles
     assert all(is_verbatim(citation.quote, kb_page_text(outline_kb, DOCS, citation.pdf_page)) for citation in answer.citations)
 
 
@@ -748,3 +752,172 @@ def test_a_model_that_misbehaves_is_not_retried(kb, registry, monkeypatch) -> No
     assert answer.answer_type == "refusal"
     assert calls["n"] == 2  # the SDK's own retry, and nothing more
     assert answer.tokens.input == 2 * STUB_USAGE["input_tokens"]  # both requests were still billed
+
+
+# --- P1 group 5: deterministic multi-basis and list-completeness checks ---
+
+SUPPORTED = {"supported": True, "reason": ""}
+CONSOLIDATED_ROW = "营业收入 48,902.67 36,708.74 18,083.26"
+PARENT_ROW = "营业收入 422,334,503.58 367,087,371.75 180,832,631.58"
+
+
+def multi_basis_roles(drafts: list[dict], verifier_script: list[dict] | None = None) -> Roles:
+    """A specialist that read both bases of the outline document's income."""
+    return Roles(
+        specialist=scripted_specialist([
+            {"__tool__": ("read_page_tool", {"page_no": 1})},
+            {"__tool__": ("read_page_tool", {"page_no": 3})},
+            {"found": True, "notes": "两种口径都读了", "key_spans": [f"{DOCS}:1:4", f"{DOCS}:3:0"]},
+        ]),
+        answerer=scripted_other(Draft, drafts),
+        verifier=scripted_other(Verification, verifier_script or [SUPPORTED]),
+        settings=None,
+    )
+
+
+def test_a_single_basis_answer_is_reworked_to_cover_both(outline_kb, registry) -> None:
+    only_consolidated = draft_spec(
+        answer_text="2016 年营业收入为 48,902.67 万元。",
+        number=48_902.67,
+        unit="万元",
+        spans=[f"{DOCS}:1:4"],
+        quotes={f"{DOCS}:1:4": CONSOLIDATED_ROW},
+    )
+    both = draft_spec(
+        answer_text="合并口径营业收入 48,902.67 万元；母公司口径 42,233.45 万元。",
+        number=48_902.67,
+        unit="万元",
+        spans=[f"{DOCS}:1:4", f"{DOCS}:3:0"],
+        quotes={f"{DOCS}:1:4": CONSOLIDATED_ROW, f"{DOCS}:3:0": PARENT_ROW},
+    )
+    trace = QuestionTrace(question_id="q1")
+    answer = run(
+        outline_kb,
+        registry,
+        multi_basis_roles([only_consolidated, both]),
+        "苏州东微半导体2016年的营业收入是多少？",
+        trace=trace,
+    )
+
+    assert answer.answer_type == "number"
+    assert len(answer.citations) == 2
+    assert "母公司" in answer.answer
+    assert trace.checks and trace.checks[0]["action"] == "rework"
+    assert "母公司口径" in trace.checks[0]["detail"]
+
+
+def test_a_rework_that_still_covers_one_basis_refuses(outline_kb, registry) -> None:
+    only_consolidated = draft_spec(
+        answer_text="2016 年营业收入为 48,902.67 万元。",
+        number=48_902.67,
+        unit="万元",
+        spans=[f"{DOCS}:1:4"],
+        quotes={f"{DOCS}:1:4": CONSOLIDATED_ROW},
+    )
+    answer = run(
+        outline_kb,
+        registry,
+        multi_basis_roles([only_consolidated, only_consolidated]),
+        "苏州东微半导体2016年的营业收入是多少？",
+    )
+
+    assert answer.answer_type == "refusal"
+    assert "仍未满足输出纪律" in answer.answer
+    assert "母公司口径" in answer.answer
+
+
+def test_single_basis_is_allowed_when_only_one_was_read(outline_kb, registry) -> None:
+    # the specialist read page 1 only: one basis in evidence, one value is a fact
+    from prospectus_qa.agent.gate import GateOutcome
+    from prospectus_qa.agent.pipeline import _multi_basis_failure
+    from prospectus_qa.agent.roles import EvidenceEntry
+
+    evidence = {
+        f"{DOCS}:1:4": EvidenceEntry(
+            span=f"{DOCS}:1:4",
+            kind="text",
+            page_no=1,
+            text=CONSOLIDATED_ROW,
+            section="第九节 财务会计信息 › 合并利润表",
+        )
+    }
+    gate = GateOutcome(citations=[], kept=[f"{DOCS}:1:4"], replaced=[], dropped=[])
+    assert _multi_basis_failure("2016年的营业收入是多少？", evidence, gate) is None
+
+
+def test_list_completeness_reworks_a_partial_sibling_set(outline_kb, registry) -> None:
+    three = ["（一）合并财务报表", "合并利润表", "（二）母公司财务报表"]
+    four = three + ["资产负债表"]
+    spans = [f"{DOCS}:1:2", f"{DOCS}:1:3", f"{DOCS}:2:0", f"{DOCS}:2:1"]
+    partial = draft_spec(
+        answer_text="财务报表类别如下。",
+        answer_type="list",
+        number=None,
+        unit=None,
+        spans=spans[:3],
+        quotes=dict(zip(spans[:3], three)),
+        items=three,
+    )
+    complete = draft_spec(
+        answer_text="财务报表类别如下。",
+        answer_type="list",
+        number=None,
+        unit=None,
+        spans=spans,
+        quotes=dict(zip(spans, four)),
+        items=four,
+    )
+    roles = Roles(
+        specialist=scripted_specialist([
+            {"__tool__": ("find_section_tool", {"title": "财务会计信息"})},
+            {"__tool__": ("list_section_tool", {"section_no": 1})},
+            {"found": True, "notes": "标题清单", "key_spans": spans},
+        ]),
+        answerer=scripted_other(Draft, [partial, complete]),
+        verifier=scripted_other(Verification, [SUPPORTED]),
+        settings=None,
+    )
+    trace = QuestionTrace(question_id="q1")
+    answer = run(outline_kb, registry, roles, "列出苏州东微半导体财务报表的全部类别。", trace=trace)
+
+    assert answer.answer_type == "list"
+    assert answer.items == four
+    assert "共 4 项" in answer.answer
+    assert trace.checks and "缺：资产负债表" in trace.checks[0]["detail"]
+
+
+def test_list_completeness_ignores_untouched_levels() -> None:
+    from prospectus_qa.agent.gate import GateOutcome
+    from prospectus_qa.agent.pipeline import _list_completeness_failure
+    from prospectus_qa.agent.roles import Draft, EvidenceEntry
+
+    def heading(span: str, text: str, section: str) -> EvidenceEntry:
+        return EvidenceEntry(span=span, kind="title", page_no=2, text=text, section=section)
+
+    level_two = "第四节 风险因素"
+    level_three_a = "第四节 风险因素 › 市场风险"
+    evidence = {
+        "d:2:0": heading("d:2:0", "市场风险", level_two),
+        "d:2:1": heading("d:2:1", "经营风险", level_two),
+        "d:2:2": heading("d:2:2", "政策风险", level_two),
+        # a third-level heading sits under its own chain: never in the pool above
+        "d:3:0": heading("d:3:0", "汇率波动风险", level_three_a),
+    }
+    draft = Draft(
+        answer="共 3 项。",
+        answer_type="list",
+        items=["市场风险", "经营风险", "政策风险"],
+        cited_spans=[{"span": "d:2:0"}, {"span": "d:2:1"}, {"span": "d:2:2"}],
+    )
+    gate = GateOutcome(citations=[], kept=["d:2:0", "d:2:1", "d:2:2"], replaced=[], dropped=[])
+    assert _list_completeness_failure(draft, evidence, gate) is None
+
+    partial = Draft(
+        answer="共 2 项。",
+        answer_type="list",
+        items=["市场风险", "经营风险"],
+        cited_spans=[{"span": "d:2:0"}, {"span": "d:2:1"}],
+    )
+    gate = GateOutcome(citations=[], kept=["d:2:0", "d:2:1"], replaced=[], dropped=[])
+    failure = _list_completeness_failure(partial, evidence, gate)
+    assert failure is not None and "政策风险" in failure

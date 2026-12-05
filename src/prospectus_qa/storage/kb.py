@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,6 +38,8 @@ from ..text import normalize_for_match
 SCHEMA_VERSION = "1"
 CHUNK_KINDS = frozenset({BlockKind.TEXT})
 """Blocks whose text becomes a search chunk: body text, including unclaimed notes."""
+TRIGRAM_CHARS = 3
+"""A trigram index has nothing to match a shorter query against."""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -161,16 +164,46 @@ class KnowledgeBase:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # pydantic-ai runs the sync tools in an executor thread while the
-        # pipeline created this connection on the caller's thread; access stays
-        # serialized (questions are answered one at a time), so the thread check
-        # is switched off rather than opening a connection per call.
-        self.connection = sqlite3.connect(self.path, check_same_thread=False)
-        self.connection.execute("PRAGMA foreign_keys = ON")
-        self.connection.executescript(SCHEMA)
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._open_connections: list[sqlite3.Connection] = []
+        self._closed = False
+        self._open()
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """The calling thread's own connection to the file.
+
+        The QA tools run in worker threads, and a model's batch of parallel tool
+        calls runs several of them at once. On one shared connection two threads
+        step the same prepared statement concurrently: SQLite answers
+        ``InterfaceError: bad parameter or other API misuse`` or, worse, returns
+        no rows at all. So every thread gets its own connection. Reads are then
+        independent, and a write keeps its transaction on the thread that
+        opened it.
+        """
+        if self._closed:
+            raise RuntimeError("the knowledge base is closed")
+        connection = getattr(self._local, "connection", None)
+        return connection if connection is not None else self._open()
+
+    def _open(self) -> sqlite3.Connection:
+        """A new connection for the calling thread, registered so ``close`` reaches it."""
+        with self._lock:
+            connection = sqlite3.connect(self.path, check_same_thread=False)
+            connection.execute("PRAGMA foreign_keys = ON")
+            if not self._open_connections:
+                connection.executescript(SCHEMA)
+            self._open_connections.append(connection)
+        self._local.connection = connection
+        return connection
 
     def close(self) -> None:
-        self.connection.close()
+        with self._lock:
+            for connection in self._open_connections:
+                connection.close()
+            self._open_connections.clear()
+            self._closed = True
 
     def __enter__(self) -> Self:
         return self
@@ -197,24 +230,31 @@ class KnowledgeBase:
         ``text.normalize_for_match``), so a term a line break splits in the page
         text is still found; the returned ``text`` is the block's verbatim text.
         The query is one quoted phrase, which under the trigram tokenizer means
-        ordinary substring search; FTS query syntax is not exposed. ``doc_id``
+        ordinary substring search; FTS query syntax is not exposed. A phrase
+        shorter than three characters cannot use the index and is answered by a
+        scan of the normalized chunks, the most frequent ones first. ``doc_id``
         scopes the search to one document.
         """
         needle = normalize_for_match(query)
         if not needle:
             return []
+        source = "FROM chunks_fts f JOIN chunks c ON c.chunk_id = f.rowid "
+        columns = "SELECT c.doc_id, c.page_no, c.block_no, c.text "
+        if len(needle) < TRIGRAM_CHARS:
+            frequency = "(length(f.text) - length(replace(f.text, ?, ''))) DESC, c.page_no"
+            condition, parameters = "WHERE instr(f.text, ?) > 0", [needle]
+            if doc_id is not None:
+                condition, parameters = "WHERE c.doc_id = ? AND instr(f.text, ?) > 0", [doc_id, needle]
+            return self.connection.execute(
+                f"{columns}{source}{condition} ORDER BY {frequency} LIMIT ?", [*parameters, needle, limit]
+            ).fetchall()
         condition, parameters = "WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?", [f'"{needle}"', limit]
         if doc_id is not None:
             condition, parameters = (
                 "WHERE chunks_fts MATCH ? AND c.doc_id = ? ORDER BY rank LIMIT ?",
                 [f'"{needle}"', doc_id, limit],
             )
-        return self.connection.execute(
-            "SELECT c.doc_id, c.page_no, c.block_no, c.text "
-            "FROM chunks_fts f JOIN chunks c ON c.chunk_id = f.rowid "
-            f"{condition}",
-            parameters,
-        ).fetchall()
+        return self.connection.execute(f"{columns}{source}{condition}", parameters).fetchall()
 
     def replace_document(
         self,

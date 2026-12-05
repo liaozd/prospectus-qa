@@ -42,18 +42,34 @@ def mini_dataset(tmp_path):
     return root, build_manifest(root), dict(MINI_FILES)
 
 
+def _knowledge_base(path, documents):
+    """A knowledge base holding the given ``(parsed, canonical)`` documents."""
+    from prospectus_qa.ingest import build_sections, label_pages, merge_tables
+    from prospectus_qa.storage import KnowledgeBase
+
+    base = KnowledgeBase(path)
+    for parsed, canonical in documents:
+        base.replace_document(
+            parsed, canonical, label_pages(parsed, canonical), merge_tables(parsed), build_sections(parsed, canonical)
+        )
+    return base
+
+
 @pytest.fixture
 def sample_kb(tmp_path):
     """A knowledge base holding the shared sample document."""
     from sample_corpus import sample_documents
 
-    from prospectus_qa.ingest import build_sections, label_pages, merge_tables
-    from prospectus_qa.storage import KnowledgeBase
+    base = _knowledge_base(tmp_path / "sample.sqlite", [sample_documents()])
+    yield base
+    base.close()
 
-    parsed, canonical = sample_documents()
-    base = KnowledgeBase(tmp_path / "sample.sqlite")
-    base.replace_document(
-        parsed, canonical, label_pages(parsed, canonical), merge_tables(parsed), build_sections(parsed, canonical)
-    )
+
+@pytest.fixture
+def outline_kb(tmp_path):
+    """A knowledge base holding the three-page outline document, sections included."""
+    from sample_corpus import outline_document
+
+    base = _knowledge_base(tmp_path / "outline.sqlite", [outline_document()])
     yield base
     base.close()

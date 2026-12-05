@@ -21,12 +21,11 @@ profiles:
     chat:
       base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
       api_key_env: DASHSCOPE_API_KEY
-      # Picked by the user for price (2026-12-05, docs/spikes.md). It solved 6/10
-      # of the tool benchmark vs 8-9/10 for qwen4-35b-a3b — weaker structured
-      # output, which the deterministic gates compensate. Its weights are NOT
-      # published (Qwen has no 3.7-series on Hugging Face or ModelScope), so this
-      # profile cannot be self-deployed; the local profile is the deployment path.
-      model: qwen3.7-flash
+      # qwen4-35b-a3b (2026-12-05, docs/spikes.md): solved 9/10 of the tool
+      # benchmark vs 6/10 for qwen3.7-flash, at a higher price. A 35B MoE with
+      # 3B active params; weights are public (Apache-2.0), so this profile can
+      # also be self-deployed if the hosted endpoint is dropped.
+      model: qwen4-35b-a3b
       # Thinking mode stays off inside agent loops: it inflates latency and
       # output tokens, which are reported per question.
       extra_body:

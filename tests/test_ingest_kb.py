@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -116,11 +118,49 @@ def test_the_fts_index_finds_a_chinese_substring_even_across_a_line_break(kb: Kn
     assert kb.search_chunks("不存在的字串XYZ") == []
 
 
-def test_a_short_query_is_answered_without_an_error(kb: KnowledgeBase) -> None:
-    # Two characters cannot form a trigram; the answer is simply no hits.
-    assert kb.search_chunks("投向") == []
+def test_a_short_query_is_answered_by_a_scan(kb: KnowledgeBase) -> None:
+    # Two characters cannot form a trigram, so the index has nothing to match
+    # them against; the document's normalized chunks are scanned instead.
+    hits = kb.search_chunks("投向")
+
+    assert [(doc_id, page_no, block_no) for doc_id, page_no, block_no, _text in hits] == [("d", 2, 2)]
+    assert kb.search_chunks("投向", doc_id="d") == hits
+    assert kb.search_chunks("不存在的字串XY") == []
     assert kb.search_chunks("") == []
     assert kb.search_chunks("  \r\n") == []
+
+
+def test_threads_do_not_share_one_connection(kb: KnowledgeBase) -> None:
+    # The QA tools run a model's batch of parallel tool calls in several threads
+    # at once. On one shared connection that raised "bad parameter or other API
+    # misuse" or silently returned no rows; every thread now has its own.
+    workers, rounds = 8, 25
+    barrier = threading.Barrier(workers)
+
+    def hammer(_worker: int) -> list[int]:
+        counts = []
+        for _round in range(rounds):
+            barrier.wait()  # every thread issues the same query at the same moment
+            counts.append(len(kb.search_chunks("募集资金投向超级结")))
+        return counts
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(hammer, range(workers)))
+
+    assert results == [[1] * rounds] * workers
+
+
+def test_close_reaches_the_connections_of_every_thread(tmp_path: Path) -> None:
+    base = KnowledgeBase(tmp_path / "threads.sqlite")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(base.counts).result()["docs"] == 0  # a worker opens a connection of its own
+
+    base.close()
+
+    with pytest.raises(RuntimeError, match="closed"):
+        base.counts()
+    with pytest.raises(RuntimeError, match="closed"), concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(base.counts).result()
 
 
 def test_a_second_document_appends_and_chunk_ids_continue(kb: KnowledgeBase) -> None:

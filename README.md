@@ -107,7 +107,9 @@ uv run python -m prospectus_qa ingest run --force
 
 解析用 MinerU 4.3 的 `basic` 档加 `--ocr-mode txt`（有文本层的 PDF 不跑 OCR，实测约 1.8 页/秒；档位与速度的实测见 `docs/spikes.md`）。解析参数全部显式传入，模型源固定 ModelScope，遥测与版本检查关闭，不调用任何 LLM——入库产物是确定性的，同版本同档位重新解析逐字节相同。
 
-知识库的检索单元是正文块（页眉、页码、目录条目与表格不进全文索引，表格通过行式存储用 `read_table` 读取）。每个块带 span 标识（`doc_id`、物理页码、块号）与其在页文本中的字符区间，引用从区间原文复制，按统一的规范化规则逐字校验。
+知识库的检索单元是正文块（页眉、页码、目录条目、标题与表格不进全文索引）。因此专员的工具除全文检索外还有按标题定位章节的 `find_section`，以及读取行式存储表格的 `read_table`；读页面时每个表格块带着自己的 `table_no`，页面带着它上方的最近几个章节标题（财务报表分合并与母公司两种口径，页面上未必写明，章节里写着）。全文索引按三字切分，少于三个字的检索词改为对该文档做线性扫描。每个块带 span 标识（`doc_id`、物理页码、块号）与其在页文本中的字符区间，引用从区间原文复制，按统一的规范化规则逐字校验。
+
+知识库对每个线程各开一条 SQLite 连接。模型一次请求可以并行发起多个工具调用，它们在不同线程里同时执行；共用一条连接时 SQLite 会报 `bad parameter or other API misuse`，或者更糟——静默返回空结果。
 
 审计报告字段：逐文档的 `doc_id`、`source_file`、`status`（ok/failed/skipped）、页数与块数等统计（`stats`）、块文本保真率（`fidelity_rate`）与未进文本层的块数（`blocks_without_characters`，扫描页的 OCR 文本不能作引用）、无主字符数（`unclaimed_chars`，表注等）；失败文档另有 `error`。`totals` 汇总 ok/failed/skipped，与入库清单的文档总数一致。
 
@@ -123,14 +125,17 @@ uv run python run.py --input questions.jsonl --output answers.jsonl
 
 ### 日志
 
-每答完一题在标准输出打一行结论，下一行缩进列出专员实际调用的工具与参数：
+每答完一题在标准输出打一行结论，下面缩进列出各角色实际调用的工具与参数：
 
 ```
-[q3] number | citations=2 | 42811 ms | tokens 15749/3633 | steps=4 searches=3 | 拟投入募集资金合计 93,869.10 万元
-    search_doc({"query": "募集资金"}); read_table({"table_no": 340})
+[q3] number | citations=1 | 22972 ms | tokens 29798/1180 | steps=12 searches=8 | 拟投入募集资金合计 93,869.10 万元
+    specialist: search_doc_tool({"query": "募集资金"}); find_section_tool({"title": "募集资金运用"}); read_page_tool({"page_no": 309})
+    answerer: calc_tool({"expression": "20414.58+10770.32"})
 ```
 
-限流导致的端点错误会逐次打印（`specialist attempt 1/3 failed: …`、`specialist retry 2/3 in 15s`）——按量付费端点的“bad parameter or other API misuse” 400 实测为分钟级限流，管线对专员阶段做最多 3 次尝试、15s/60s 指数退避，问答全程串行，绝不并发调用。
+专员中途耗尽预算时结论行带 `STEP LIMIT`，管线带着已读到的证据继续作答。预算同时数请求和 token：专员最多 10 次请求、输入不超过 5 万 token，单份草稿最多 6 次请求、不超过 4 万——每次请求都会把已读的内容重发一遍，只数请求次数约束不了成本。token 数是这道题的实际账单：被预算截停的运行没有结果对象可读，用量取自每次请求前后的计量。
+
+角色调用遇到端点侧的故障（超时、5xx）时逐次打印 `… attempt 1/3 failed`，最多尝试 3 次、间隔 5s/20s。两类情况不重试：管线自己的预算停止（专员 10 次请求、单份草稿 6 次），以及 SDK 已重试过仍然行为异常的模型——重复它们只会得到同样的结果。日志里若出现 `bad parameter or other API misuse`，那是 SQLite 的报错而不是模型端点的；它曾来自并行工具调用共用一条连接，按上面的每线程连接不应再出现。
 
 ### 留痕
 
@@ -138,7 +143,9 @@ uv run python run.py --input questions.jsonl --output answers.jsonl
 
 ### 拒答语义
 
-拒答是一等结果：未收录（路由失败）、未披露（招股意向书定价前不载的信息）、未能确认（检索充分但证据不足）、引用被全部剔除、校验两轮不通过，都会以 `refusal` 类型输出并说明原因，绝不编造。引用一律取自页面文本层并经逐字校验；作答文本自称“未披露”而类型不是拒答的草稿会被强制改为拒答。
+拒答是一等结果：未收录（路由失败）、未披露（招股意向书定价前不载的信息）、未能确认（检索充分但证据不足）、引用被全部剔除、校验两轮不通过，都会以 `refusal` 类型输出并说明原因，绝不编造。问题问的是招股意向书按性质不载的信息（发行价格、市盈率等）时，专员读到占位符（如“人民币【】元”）即停，直接按未披露拒答。引用一律取自页面文本层并经逐字校验；作答文本自称“未披露”而类型不是拒答的草稿会被强制改为拒答。
+
+作答的一条纪律是引用必须覆盖答案：答案里写到的每个数字、每个事实都要能在某条引用原文里找到，校验员据此驳回，作答员要么扩大引用、要么删去引用之外的内容。
 
 ## 配置
 
@@ -152,10 +159,10 @@ uv run python run.py --input questions.jsonl --output answers.jsonl
 
 | profile | 对话模型 | 向量模型 | 权重是否公开 | 用途 |
 |---|---|---|---|---|
-| `dashscope` | `qwen3.7-flash`（阿里云，按量付费） | `BAAI/bge-m3`（本地） | **否**：API 专供，Qwen 未发布 3.7 系权重 | 开发期，没有 GPU 的机器 |
+| `dashscope` | `qwen4-35b-a3b`（阿里云，按量付费） | `BAAI/bge-m3`（本地） | 是，Apache-2.0 | 开发期，没有 GPU 的机器 |
 | `local` | `Qwen/Qwen3-14B-AWQ`（vLLM，本地） | `BAAI/bge-m3`（本地） | 是，Apache-2.0 | 目标机，RTX 4060 Ti 16GB |
 
-切换 profile：修改 `active_profile`，或设置环境变量 `PROSPECTUS_QA_LLM_PROFILE`。接入地址同样可不改文件直接换：`PROSPECTUS_QA_LLM_CHAT_BASE_URL` 与 `PROSPECTUS_QA_LLM_EMBED_BASE_URL` 会覆盖 `models.yaml` 里所有 profile 的对应地址。托管模型由用户按价格选定 qwen3.7-flash：与 qwen4-35b-a3b（可自部署，Apache-2.0）的对比是 6/10 对 8–9/10 的解题率，结构化输出较弱，由确定性闸门兜底；对比数据见 `docs/spikes.md`。
+切换 profile：修改 `active_profile`，或设置环境变量 `PROSPECTUS_QA_LLM_PROFILE`。接入地址同样可不改文件直接换：`PROSPECTUS_QA_LLM_CHAT_BASE_URL` 与 `PROSPECTUS_QA_LLM_EMBED_BASE_URL` 会覆盖 `models.yaml` 里所有 profile 的对应地址。托管模型为 qwen4-35b-a3b（35B MoE、激活 3B）：工具调用基准 9/10，高于 qwen3.7-flash 的 6/10（价格更高，曾因价格短暂试用 flash 后换回）；权重公开（Apache-2.0），必要时可自部署；对比数据见 `docs/spikes.md`。
 
 ## 开发命令
 

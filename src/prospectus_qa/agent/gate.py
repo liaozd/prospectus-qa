@@ -3,10 +3,10 @@
 D8's mechanism, as code. The model cites spans, never quotes; the gate builds
 each citation by copying the quote out of the stored block, and when the model
 volunteers a quote anyway the gate verifies it against the page — a rewritten
-quote is replaced by the most similar fragment of the page (at least 0.95
-similar), an unverifiable one is dropped. A draft whose citations all dropped
-turns into a refusal: an answer that cannot point at its source is not an
-answer.
+quote is replaced by the page's own text it points at (at least 0.95 of it
+found there, in order), an unverifiable one is dropped. A draft whose citations
+all dropped turns into a refusal: an answer that cannot point at its source is
+not an answer.
 """
 
 from __future__ import annotations
@@ -85,51 +85,81 @@ def build_citation(kb: KnowledgeBase, entry: EvidenceEntry, claimed_quote: str |
     )
 
 
+def _resolve_span(span: str, evidence: dict[str, EvidenceEntry]) -> str | None:
+    """The evidence key a cited span names, or None when it names none.
+
+    The evidence pack shows spans shortened to ``page:block`` (one document is
+    in play), so a citation is matched as given and then by its page and block.
+    Brackets or quotes a model copied around it are ignored: a span is
+    ``hex:int:int`` and never contains any.
+    """
+    bare = span.strip().strip("[]()`<>\"'“”")
+    if bare in evidence:
+        return bare
+    matches = [key for key in evidence if key.endswith(f":{bare}")]
+    return matches[0] if len(matches) == 1 else None
+
+
 def apply_gate(
     kb: KnowledgeBase, evidence: dict[str, EvidenceEntry], cited: list[CitedSpan]
 ) -> GateOutcome:
     outcome = GateOutcome(citations=[], kept=[], replaced=[], dropped=[])
     seen: set[str] = set()
     for citation in cited:
-        if citation.span in seen:
-            continue
-        seen.add(citation.span)
-        entry = evidence.get(citation.span)
-        if entry is None:
+        span = _resolve_span(citation.span, evidence)
+        if span is None:
             outcome.dropped.append(f"{citation.span}: not among the evidence read")
             continue
+        if span in seen:
+            continue
+        seen.add(span)
+        entry = evidence[span]
         built, action = build_citation(kb, entry, citation.quote)
         if built is None:
-            outcome.dropped.append(f"{citation.span}: {action}")
+            outcome.dropped.append(f"{span}: {action}")
         elif action == "kept as written":
             outcome.citations.append(built)
-            outcome.kept.append(citation.span)
+            outcome.kept.append(span)
         elif action == "replaced by the page's own fragment":
             outcome.citations.append(built)
-            outcome.replaced.append(citation.span)
+            outcome.replaced.append(span)
         else:
             outcome.citations.append(built)
-            outcome.kept.append(citation.span)
+            outcome.kept.append(span)
     return outcome
 
 
 def find_similar_fragment(page_text: str, fragment: str, threshold: float) -> str | None:
-    """The page's own text that best matches ``fragment``, if close enough.
+    """The page's own text that ``fragment`` points at, if close enough.
 
-    Both sides are compared in normalized form, and the winner is mapped back to
-    the raw page text, so the returned quote is verbatim on the page.
+    The claim is anchored on the page by its longest common run, and the page
+    window around that anchor is then compared with it in order: the claim is
+    found when at least ``threshold`` of its characters reappear there in
+    sequence. A longest-run test alone would fail a 340-character quote over one
+    changed punctuation mark in the middle, which cuts its longest run in half.
+
+    Both sides are compared in normalized form, and the result is mapped back to
+    the raw page text — from the first to the last matched character — so the
+    returned quote is always verbatim on the page, whatever the model wrote.
     """
     page_norm, index_of = _normalized(page_text)
     fragment_norm = normalize_for_match(fragment)
     if not fragment_norm or len(page_norm) < len(fragment_norm):
         return None
-    matcher = SequenceMatcher(None, fragment_norm, page_norm, autojunk=False)
-    match = matcher.find_longest_match(0, len(fragment_norm), 0, len(page_norm))
-    if match.size == 0 or match.size / max(1, len(fragment_norm)) < threshold:
+    anchor = SequenceMatcher(None, fragment_norm, page_norm, autojunk=False).find_longest_match(
+        0, len(fragment_norm), 0, len(page_norm)
+    )
+    if anchor.size == 0:
         return None
-    start_raw = index_of[match.b]
-    end_raw = index_of[match.b + match.size - 1] + 1
-    return page_text[start_raw:end_raw]
+    low = max(0, anchor.b - len(fragment_norm))
+    high = min(len(page_norm), anchor.b + anchor.size + len(fragment_norm))
+    runs = SequenceMatcher(None, fragment_norm, page_norm[low:high], autojunk=False).get_matching_blocks()
+    matched = [run for run in runs if run.size]
+    if sum(run.size for run in matched) / len(fragment_norm) < threshold:
+        return None
+    first = min(run.b for run in matched)
+    last = max(run.b + run.size for run in matched)
+    return page_text[index_of[low + first] : index_of[low + last - 1] + 1]
 
 
 def _normalized(text: str) -> tuple[str, list[int]]:

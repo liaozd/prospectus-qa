@@ -1,10 +1,18 @@
-"""The four reading tools of the document specialist, with their return discipline.
+"""The reading tools of the document specialist, with their return discipline.
 
-Every result carries a span ``(doc_id, page_no, block_no)`` so the answer can
-cite it, and every function enforces the caps of D6: at most five search hits of
-150 characters, one page read of about 1200 tokens' worth of text, at most 40
-table rows, at most 80 section items. The caps are the context budget of a
-14B-class model; the specialist paginates with the offsets the results carry.
+Every result carries a span ``doc_id:page_no:block_no`` so the answer can cite
+it, and every function enforces the caps of D6: at most five search hits of 150
+characters, one page read of about 1200 tokens' worth of text, at most 40 table
+rows, at most 80 section items. The caps are the context budget of a 14B-class
+model; the specialist paginates with the offsets the results carry.
+
+Body text is the only thing the full-text index holds: headings and tables are
+not search hits. ``find_sections`` is how the specialist reaches a chapter, and
+a page read hands back the ``table_no`` that ``read_table`` needs, so a table is
+always reachable from the page it sits on. A page read also names the headings
+above the page, because where a table sits is part of what it means — the
+income statement two pages after ``（二）母公司财务报表`` is the parent company's,
+and nothing on the page itself says so.
 """
 
 from __future__ import annotations
@@ -20,6 +28,9 @@ MAX_PAGE_CHARS = 1600
 """About 1200 tokens of mixed Chinese and digits (D6: "约 1200 token")."""
 MAX_TABLE_ROWS = 40
 MAX_SECTION_ITEMS = 80
+MAX_SECTION_MATCHES = 20
+MAX_CONTEXT_HEADINGS = 4
+"""How many of the headings above a page are enough to place it."""
 
 
 def search_doc(kb: KnowledgeBase, doc_id: str, query: str, *, limit: int = MAX_SEARCH_HITS) -> list[SearchHit]:
@@ -34,11 +45,27 @@ class PageSlice:
     doc_id: str
     page_no: int
     printed_label: str
+    context: list[dict]
+    """The last headings at or before this page, in document order: where the page sits."""
+
     blocks: list[dict]
-    """``{block_no, kind, span, text}`` in reading order."""
+    """``{block_no, kind, span, table_no, text}`` in reading order; ``span`` is ``doc:page:block``."""
 
     next_block: int | None
     """Where a continuation read would start; ``None`` when the page is exhausted."""
+
+
+def page_headings(kb: KnowledgeBase, doc_id: str, page_no: int, *, limit: int = MAX_CONTEXT_HEADINGS) -> list[dict]:
+    """The last ``limit`` section headings at or before a page, in document order."""
+    rows = kb.connection.execute(
+        "SELECT section_no, title, level, page_no FROM sections WHERE doc_id = ? AND page_no <= ? "
+        "ORDER BY page_no DESC, section_no DESC LIMIT ?",
+        (doc_id, page_no, max(1, limit)),
+    ).fetchall()
+    return [
+        {"section_no": section_no, "title": title, "level": level, "page_no": page}
+        for section_no, title, level, page in reversed(rows)
+    ]
 
 
 def read_page(
@@ -55,8 +82,9 @@ def read_page(
     budget = max(1, max_chars)
     used = 0
     next_block = None
-    for block_no, kind, text in kb.connection.execute(
-        "SELECT block_no, kind, text FROM blocks WHERE doc_id = ? AND page_no = ? AND block_no >= ? ORDER BY block_no",
+    for block_no, kind, table_no, text in kb.connection.execute(
+        "SELECT block_no, kind, table_no, text FROM blocks "
+        "WHERE doc_id = ? AND page_no = ? AND block_no >= ? ORDER BY block_no",
         (doc_id, page_no, start_block),
     ):
         if not text.strip():
@@ -68,13 +96,19 @@ def read_page(
             {
                 "block_no": block_no,
                 "kind": kind,
-                "span": {"doc_id": doc_id, "page_no": page_no, "block_no": block_no},
+                "table_no": table_no,
+                "span": f"{doc_id}:{page_no}:{block_no}",
                 "text": text,
             }
         )
         used += len(text)
     return PageSlice(
-        doc_id=doc_id, page_no=page_no, printed_label=printed_label, blocks=blocks, next_block=next_block
+        doc_id=doc_id,
+        page_no=page_no,
+        printed_label=printed_label,
+        context=page_headings(kb, doc_id, page_no),
+        blocks=blocks,
+        next_block=next_block,
     )
 
 
@@ -139,6 +173,15 @@ class SectionItem:
     level: int
     page_no: int
     parent: int | None
+    block_no: int | None = None
+    """The block the title was cut from, when that block is in the text layer."""
+    doc_id: str = ""
+    """Set by ``list_section``, which is also what resolves ``block_no``."""
+
+    @property
+    def span(self) -> str | None:
+        """``doc:page:block`` of the heading block, when it is known."""
+        return None if self.block_no is None or not self.doc_id else f"{self.doc_id}:{self.page_no}:{self.block_no}"
 
 
 @dataclass(frozen=True)
@@ -153,6 +196,18 @@ class SectionListing:
     truncated: bool
 
 
+def _heading_blocks(kb: KnowledgeBase, doc_id: str, page_no: int) -> dict[str, int]:
+    """Whitespace-collapsed title text → block number, for one page's title blocks.
+
+    A section's title is its title block's text with the whitespace collapsed
+    (``ingest.sections.build_sections``), so this is how a title finds its block.
+    """
+    rows = kb.connection.execute(
+        "SELECT block_no, text FROM blocks WHERE doc_id = ? AND page_no = ? AND kind = 'title'", (doc_id, page_no)
+    ).fetchall()
+    return {" ".join(text.split()): block_no for block_no, text in rows}
+
+
 def list_section(
     kb: KnowledgeBase, doc_id: str, section_no: int, *, max_items: int = MAX_SECTION_ITEMS
 ) -> SectionListing:
@@ -160,6 +215,7 @@ def list_section(
 
     The subtree is every section that follows the root in document order and
     sits deeper than it; the first title at the root's level or above ends it.
+    Each item carries the span of its heading block, so a heading is quotable.
     """
     row = kb.connection.execute(
         "SELECT section_no, title, level, page_no, parent FROM sections WHERE doc_id = ? AND section_no = ?",
@@ -167,7 +223,16 @@ def list_section(
     ).fetchone()
     if row is None:
         raise ValueError(f"{doc_id} has no section {section_no}")
-    root = SectionItem(section_no=row[0], title=row[1], level=row[2], page_no=row[3], parent=row[4])
+    headings: dict[int, dict[str, int]] = {}
+
+    def located(section_no: int, title: str, level: int, page: int, parent: int | None) -> SectionItem:
+        blocks = headings.setdefault(page, _heading_blocks(kb, doc_id, page))
+        return SectionItem(
+            section_no=section_no, title=title, level=level, page_no=page, parent=parent,
+            block_no=blocks.get(title), doc_id=doc_id,
+        )
+
+    root = located(*row)
     items = [root]
     truncated = False
     for no, title, level, page, parent in kb.connection.execute(
@@ -180,16 +245,22 @@ def list_section(
         if len(items) >= max(1, max_items):
             truncated = True
             break
-        items.append(SectionItem(section_no=no, title=title, level=level, page_no=page, parent=parent))
+        items.append(located(no, title, level, page, parent))
     return SectionListing(doc_id=doc_id, root=root, items=items, truncated=truncated)
 
 
-def find_sections(kb: KnowledgeBase, doc_id: str, text: str) -> list[SectionItem]:
-    """Sections whose title contains ``text``, for the specialist to pick from."""
+def find_sections(
+    kb: KnowledgeBase, doc_id: str, text: str, *, limit: int = MAX_SECTION_MATCHES
+) -> list[SectionItem]:
+    """At most ``limit`` sections whose title contains ``text``, in document order.
+
+    TOC entries are not sections, so a title is found where it is written out,
+    not in the contents pages that repeat it.
+    """
     rows = kb.connection.execute(
-        "SELECT section_no, title, level, page_no, parent FROM sections "
-        "WHERE doc_id = ? AND title LIKE ? ORDER BY section_no",
-        (doc_id, f"%{text}%"),
+        "SELECT section_no, title, level, page_no, parent FROM sections WHERE doc_id = ? AND instr(title, ?) > 0 "
+        "ORDER BY section_no LIMIT ?",
+        (doc_id, text, max(1, limit)),
     ).fetchall()
     return [
         SectionItem(section_no=no, title=title, level=level, page_no=page, parent=parent)

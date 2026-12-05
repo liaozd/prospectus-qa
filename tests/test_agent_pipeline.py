@@ -17,10 +17,17 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.output import DEFAULT_OUTPUT_TOOL_NAME
+from pydantic_ai.usage import RunUsage
 
 from prospectus_qa.agent import Roles
-from prospectus_qa.agent.gate import apply_gate
-from prospectus_qa.agent.pipeline import QuestionTrace, answer_batch, answer_question
+from prospectus_qa.agent.gate import apply_gate, find_similar_fragment
+from prospectus_qa.agent.pipeline import (
+    QuestionTrace,
+    _answerer_prompt,
+    _evidence_for,
+    answer_batch,
+    answer_question,
+)
 from prospectus_qa.agent.roles import (
     CitedSpan,
     Draft,
@@ -37,16 +44,20 @@ from prospectus_qa.text import is_verbatim
 
 DOCS = "d"
 BODY_SPAN = "d:2:2"  # the body-text chunk of the sample document's second page
+STUB_USAGE = {"input_tokens": 100, "output_tokens": 10}
+"""What one stubbed model request reports, so a question's token bill can be checked."""
 
 
 def _respond(entry: Any) -> ModelResponse:
     if isinstance(entry, dict) and "__tool__" in entry:
         name, args = entry["__tool__"]
-        return ModelResponse(parts=[ToolCallPart(tool_name=name, args=args)])
+        return ModelResponse(parts=[ToolCallPart(tool_name=name, args=args)], usage=RunUsage(**STUB_USAGE))
     if isinstance(entry, Exception):
         raise entry
     payload = {k: v for k, v in entry.items() if k != "__tool__"}
-    return ModelResponse(parts=[ToolCallPart(tool_name=DEFAULT_OUTPUT_TOOL_NAME, args=payload)])
+    return ModelResponse(
+        parts=[ToolCallPart(tool_name=DEFAULT_OUTPUT_TOOL_NAME, args=payload)], usage=RunUsage(**STUB_USAGE)
+    )
 
 
 def scripted_specialist(script: list[Any]) -> Agent:
@@ -61,7 +72,8 @@ def scripted_specialist(script: list[Any]) -> Agent:
     return register_specialist_tools(agent)
 
 
-def scripted_other(output_type: type, script: list[Any]) -> Agent:
+def scripted_model(script: list[Any]):
+    """A FunctionModel callback that answers with the script, repeating its last entry."""
     calls = {"n": 0}
 
     def model_fn(messages, agent_info=None):
@@ -69,7 +81,11 @@ def scripted_other(output_type: type, script: list[Any]) -> Agent:
         calls["n"] += 1
         return _respond(entry)
 
-    return Agent(FunctionModel(model_fn), output_type=output_type, retries=1)
+    return model_fn
+
+
+def scripted_other(output_type: type, script: list[Any]) -> Agent:
+    return Agent(FunctionModel(scripted_model(script)), output_type=output_type, retries=1)
 
 
 def raise_specialist() -> Agent:
@@ -151,6 +167,7 @@ def draft_spec(
     unit: str | None = "股",
     spans: list[str] | None = None,
     quotes: dict[str, str] | None = None,
+    items: list[str] | None = None,
 ) -> dict:
     cited = [{"span": span, "quote": (quotes or {}).get(span)} for span in (spans or [BODY_SPAN])]
     return {
@@ -158,7 +175,7 @@ def draft_spec(
         "answer_type": answer_type,
         "number": number,
         "unit": unit,
-        "items": [],
+        "items": items or [],
         "cited_spans": cited,
         "confidence": 0.8,
     }
@@ -196,15 +213,47 @@ def kb_page_text(kb, doc_id, page_no) -> str:
     ).fetchone()[0]
 
 
-def test_fewer_than_three_searches_cannot_conclude_no_evidence(kb, registry) -> None:
+def test_fewer_than_three_locating_attempts_cannot_conclude_no_evidence(kb, registry) -> None:
+    roles = roles_of(specialist_script(NOT_MATCHING[:1], False, []))
+    trace = QuestionTrace(question_id="q1")
+
+    # A question the document-type hint says nothing about.
+    answer = run(kb, registry, roles, "苏州东微半导体本次募集资金投资项目拟投入募集资金合计多少？", trace=trace)
+
+    assert answer.answer_type == "refusal"
+    assert "证据不足" in answer.answer
+    assert trace.specialist.get("min_effort_enforced") is True
+
+
+def test_a_hinted_question_is_not_disclosed_however_early_the_specialist_stopped(kb, registry) -> None:
+    # What an 招股意向书 does not carry is a fact about the document type; it
+    # holds even when the specialist stopped at the first placeholder it saw.
     roles = roles_of(specialist_script(NOT_MATCHING[:1], False, []))
     trace = QuestionTrace(question_id="q1")
 
     answer = run(kb, registry, roles, "苏州东微半导体本次每股发行价格是多少？", trace=trace)
 
     assert answer.answer_type == "refusal"
-    assert "证据不足" in answer.answer
-    assert trace.specialist.get("min_effort_enforced") is True
+    assert "未披露" in answer.answer
+    assert "min_effort_enforced" not in trace.specialist
+
+
+def test_section_lookups_count_as_locating_attempts(outline_kb, registry) -> None:
+    # Two searches and a section lookup are three distinct attempts to locate
+    # something: enough for a "nothing here" verdict to count.
+    roles = roles_of([
+        {"__tool__": ("search_doc_tool", {"query": "甲乙丙丁"})},
+        {"__tool__": ("search_doc_tool", {"query": "戊己庚辛"})},
+        {"__tool__": ("find_section_tool", {"title": "营业收入"})},
+        {"found": False, "notes": "没有找到"},
+    ])
+    trace = QuestionTrace(question_id="q1")
+
+    answer = run(outline_kb, registry, roles, "苏州东微半导体上年度的营业收入是多少？", trace=trace)
+
+    assert answer.answer_type == "refusal"
+    assert "未能从该文档中找到足够证据" in answer.answer
+    assert "min_effort_enforced" not in trace.specialist
 
 
 def test_three_searches_without_evidence_and_a_hint_is_not_disclosed(kb, registry) -> None:
@@ -325,11 +374,11 @@ def test_a_transient_specialist_error_is_retried_after_backoff(kb, registry, mon
 
     answer = run(kb, registry, roles, "苏州东微半导体本次公开发行股数是多少？")
 
-    assert answer.answer_type == "number"  # the retry rode out the endpoint's rate limit
-    assert slept == [15]
+    assert answer.answer_type == "number"  # the retry rode out the endpoint's hiccup
+    assert slept == [5]
 
 
-def test_the_step_limit_keeps_the_evidence_instead_of_refusing(kb, registry) -> None:
+def test_the_step_limit_keeps_the_evidence_and_the_token_bill(kb, registry) -> None:
     # More scripted searches than the specialist's request budget: the loop stops
     # mid-read, and what the tools did read must still reach the answerer.
     script = [{"__tool__": ("search_doc_tool", {"query": "募集资金"})} for _ in range(12)]
@@ -344,7 +393,14 @@ def test_the_step_limit_keeps_the_evidence_instead_of_refusing(kb, registry) -> 
 
     assert answer.answer_type == "number"
     assert "step limit" in trace.specialist.get("stopped", "")
-
+    # A run stopped by its own limit raises before a result exists to read the
+    # usage from. Its ten completed requests, the draft and the verification are
+    # still the question's bill: twelve stubbed requests in all.
+    assert answer.tokens.input == 12 * STUB_USAGE["input_tokens"]
+    assert answer.tokens.output == 12 * STUB_USAGE["output_tokens"]
+    # The stop also leaves a trace of every tool call with a digest of its return.
+    returns = [event for event in trace.log if event["event"] == "tool_return" and event["tool"] == "search_doc_tool"]
+    assert len(returns) == 10 and "hits" in returns[0]["content"]
 
 def test_a_text_answer_that_says_not_disclosed_becomes_a_refusal(kb, registry) -> None:
     roles = Roles(
@@ -459,3 +515,202 @@ def test_table_evidence_carries_page_text_and_parsed_rows(kb) -> None:
     deps.read(2, 0)  # re-reading a page must not overwrite the rows away
     assert "93,869.10" in deps.evidence["d:1:3"].rows
     assert deps.evidence["d:2:1"].text == "项目 金额"
+
+
+def test_evidence_carries_the_headings_above_its_page(outline_kb) -> None:
+    # The income statement on page 3 is the parent company's; only the headings
+    # of pages 1-2 say so, so every block read on page 3 carries them along.
+    deps = SpecialistDeps(kb=outline_kb, doc_id=DOCS)
+    deps.read(3, 0)
+
+    above = "（一）合并财务报表 › 合并利润表 › （二）母公司财务报表 › 资产负债表"
+    assert deps.evidence[f"{DOCS}:3:0"].section == above
+    prompt = _answerer_prompt("问题", _evidence_for(SpecialistReport(found=True, key_spans=[]), deps))
+    assert f"- span: 3:0（第 3 页）｜所在章节：{above}" in prompt  # page:block: one document is in play
+
+
+def test_a_citation_may_name_its_span_by_page_and_block(kb, registry) -> None:
+    # The evidence pack shows spans shortened to page:block; the gate maps them back.
+    sentence = "募集资金投向超级结与屏蔽栅功率器件产品升级及产业化项目。"
+    roles = roles_of(
+        specialist_script(MATCHING[:2], True, [BODY_SPAN]),
+        [draft_spec(spans=["2:2"], quotes={"2:2": sentence})],
+        [{"supported": True, "reason": ""}],
+    )
+
+    answer = run(kb, registry, roles, "苏州东微半导体本次公开发行股数是多少？")
+
+    assert answer.answer_type == "number"
+    assert answer.citations[0].pdf_page == 2 and answer.citations[0].quote == sentence
+
+
+def test_the_pack_skips_headers_and_does_not_repeat_a_section(outline_kb) -> None:
+    deps = SpecialistDeps(kb=outline_kb, doc_id=DOCS)
+    deps.read(1, 0)
+    deps.read(2, 0)
+    deps.record(EvidenceEntry(span=f"{DOCS}:9:0", kind="header", page_no=9, text="苏州东微半导体股份有限公司 招股意向书"))
+
+    pack = _evidence_for(SpecialistReport(found=True), deps)
+    lines = [line for line in _answerer_prompt("问题", pack).splitlines() if line.startswith("- span:")]
+
+    assert not [entry for entry in pack if entry["kind"] in ("header", "page_number")]
+    # Five entries of page 1 share one heading chain and three of page 2 another:
+    # each chain is written once, and every entry after the first says 同上.
+    assert [line.split("｜")[1].split("：")[0] for line in lines] == [
+        "所在章节", "章节", "章节", "章节", "章节", "所在章节", "章节", "章节",
+    ]
+
+
+def test_a_list_of_headings_is_an_answer_with_citations(outline_kb, registry) -> None:
+    # list_section hands back every heading of a section with the block it was
+    # cut from, so "what are the risk categories" is answered by citing headings.
+    consolidated, parent = "一、发行人最近三年主要财务报表", "（二）母公司财务报表"
+    roles = Roles(
+        specialist=scripted_specialist([
+            {"__tool__": ("find_section_tool", {"title": "财务会计信息"})},
+            {"__tool__": ("list_section_tool", {"section_no": 1})},
+            {"found": True, "notes": "标题清单", "key_spans": [f"{DOCS}:1:1", f"{DOCS}:2:0"]},
+        ]),
+        answerer=scripted_other(
+            Draft,
+            [draft_spec(answer_text="财务报表分两种。", answer_type="list", number=None, unit=None,
+                        spans=[f"{DOCS}:1:1", f"{DOCS}:2:0"], quotes={f"{DOCS}:1:1": consolidated, f"{DOCS}:2:0": parent},
+                        items=[consolidated, parent])],
+        ),
+        verifier=scripted_other(Verification, [{"supported": True, "reason": ""}]),
+        settings=None,
+    )
+
+    answer = run(outline_kb, registry, roles, "列出苏州东微半导体财务报表的类别。")
+
+    assert answer.answer_type == "list"
+    assert answer.items == [consolidated, parent]
+    assert [citation.quote for citation in answer.citations] == [consolidated, parent]
+    assert all(is_verbatim(citation.quote, kb_page_text(outline_kb, DOCS, citation.pdf_page)) for citation in answer.citations)
+
+
+def test_section_headings_carry_their_own_place_in_the_tree(outline_kb) -> None:
+    deps = SpecialistDeps(kb=outline_kb, doc_id=DOCS)
+
+    listing = deps.section(1)
+
+    assert [item["span"] for item in listing["items"]][:4] == [f"{DOCS}:1:{block}" for block in range(4)]
+    assert deps.evidence[f"{DOCS}:1:1"].section == "第九节 财务会计信息"
+    assert deps.evidence[f"{DOCS}:2:0"].section == "第九节 财务会计信息 › 一、发行人最近三年主要财务报表"
+    assert deps.evidence[f"{DOCS}:1:0"].section == ""  # the root has nothing above it
+    assert deps.find_section("利润表")["matches"] == [{"section_no": 4, "title": "合并利润表", "level": 3, "page_no": 1}]
+
+
+def test_similarity_survives_a_small_edit_in_the_middle_of_a_quote() -> None:
+    # Two quote marks differ from the page in the middle of a passage: a test on
+    # the longest common run would split the claim there and reject it.
+    head, tail = "本次发行的战略配售由保荐机构相关子公司跟投。", "本次发行初始战略配售发行数量为2,526,613股。"
+    page = f"{head}以下简称“中金丰众40号资管计划”。{tail}"
+    claim = page.replace("“", '"').replace("”", '"')
+
+    assert not is_verbatim(claim, page)
+    assert find_similar_fragment(page, claim, 0.95) == page  # the page's own text, never the model's
+    assert find_similar_fragment(page, "与页面没有任何关系的一句话，完全找不到出处。", 0.95) is None
+
+
+def test_a_span_copied_with_its_brackets_is_still_the_evidence_span(kb, registry) -> None:
+    sentence = "募集资金投向超级结与屏蔽栅功率器件产品升级及产业化项目。"
+    roles = roles_of(
+        specialist_script(MATCHING[:2], True, [BODY_SPAN]),
+        [draft_spec(spans=[f"[{BODY_SPAN}]"], quotes={f"[{BODY_SPAN}]": sentence})],
+        [{"supported": True, "reason": ""}],
+    )
+
+    answer = run(kb, registry, roles, "苏州东微半导体本次公开发行股数是多少？")
+
+    assert answer.answer_type == "number"
+    assert answer.citations[0].quote == sentence
+
+
+def test_the_evidence_budget_keeps_the_named_spans_and_cuts_the_rest(monkeypatch) -> None:
+    deps = SpecialistDeps(kb=None, doc_id=DOCS)  # a pure packing test: no page is read
+    for block in range(30):
+        deps.record(EvidenceEntry(span=f"{DOCS}:9:{block}", kind="text", page_no=9, text="字" * 700))
+    budget, one_entry = 5 * 750, 750
+    monkeypatch.setattr("prospectus_qa.agent.pipeline.EVIDENCE_REST_CHARS", budget)
+    monkeypatch.setattr("prospectus_qa.agent.pipeline.EVIDENCE_CHARS", budget)
+    named = [f"{DOCS}:9:29", f"{DOCS}:9:28"]
+
+    def carried(pack: list[dict]) -> int:
+        """What the answerer reads for a pack: the prompt it sits in, less the fixed part."""
+        return len(_answerer_prompt("问", pack)) - len(_answerer_prompt("问", []))
+
+    # With a verdict: the named spans always come, in the specialist's order,
+    # then a margin of the rest in reading order — filled up to the budget.
+    pack = _evidence_for(SpecialistReport(found=True, key_spans=named), deps)
+    assert [entry["span"] for entry in pack][:3] == [*named, f"{DOCS}:9:0"]
+    assert budget - one_entry <= carried(pack) - carried(pack[:2]) < budget + one_entry
+
+    # Without one — a run stopped by its budget: reading order, up to the whole budget.
+    pack = _evidence_for(SpecialistReport(found=True), deps)
+    assert pack[0]["span"] == f"{DOCS}:9:0"
+    assert budget - one_entry <= carried(pack) < budget + one_entry
+
+
+def test_a_specialist_that_reads_past_its_token_budget_is_stopped(kb, registry, monkeypatch) -> None:
+    # Requests alone do not bound the cost: each one re-sends what was read
+    # before. The run stops at the token cap and keeps the evidence it has.
+    monkeypatch.setattr("prospectus_qa.agent.pipeline.SPECIALIST_INPUT_TOKEN_LIMIT", 3 * STUB_USAGE["input_tokens"])
+    script = [{"__tool__": ("search_doc_tool", {"query": "募集资金"})} for _ in range(12)]
+    roles = roles_of(script, [draft_spec()], [{"supported": True, "reason": ""}])
+    trace = QuestionTrace(question_id="q1")
+
+    answer = run(kb, registry, roles, "苏州东微半导体本次公开发行股数是多少？", trace=trace)
+
+    assert answer.answer_type == "number"  # drafted from what the first four requests had read
+    assert "step limit" in trace.specialist.get("stopped", "")
+    assert answer.tokens.input == (4 + 2) * STUB_USAGE["input_tokens"]
+
+
+def test_an_answerer_that_never_converges_is_stopped(kb, registry) -> None:
+    # A draft that loops on calc may not spend the whole endpoint looking for a
+    # number the evidence does not carry.
+    class LoopingClients:
+        chat = FunctionModel(scripted_model([{"__tool__": ("calc_tool", {"expression": "1+1"})}]))
+
+    roles = Roles(
+        specialist=scripted_specialist(specialist_script(MATCHING[:2], True, [BODY_SPAN])),
+        answerer=build_answerer(LoopingClients()),  # the real answerer, with its calc tool
+        verifier=build_verifier(never_clients()),  # reached only if the stop fails
+        settings=None,
+    )
+
+    answer = run(kb, registry, roles, "苏州东微半导体本次公开发行股数是多少？")
+
+    assert answer.answer_type == "refusal"
+    assert "超出请求预算" in answer.answer
+    assert answer.tokens.input == (3 + 6) * STUB_USAGE["input_tokens"]  # three specialist requests, six draft requests
+
+
+def test_a_model_that_misbehaves_is_not_retried(kb, registry, monkeypatch) -> None:
+    # The SDK has already retried a model that keeps misbehaving; a backoff and
+    # a rerun would only repeat it, so the question is refused at once.
+    calls = {"n": 0}
+
+    def specialist_fn(messages, agent_info=None):
+        calls["n"] += 1
+        return _respond({"__tool__": ("no_such_tool", {"query": "募集资金"})})
+
+    async def no_sleep(_seconds):
+        raise AssertionError("a misbehaving model must not be waited for")
+
+    monkeypatch.setattr("prospectus_qa.agent.pipeline.asyncio.sleep", no_sleep)
+    roles = Roles(
+        specialist=register_specialist_tools(
+            Agent(FunctionModel(specialist_fn), output_type=SpecialistReport, deps_type=SpecialistDeps, retries=1)
+        ),
+        answerer=build_answerer(never_clients()),
+        verifier=build_verifier(never_clients()),
+        settings=None,
+    )
+
+    answer = run(kb, registry, roles, "苏州东微半导体本次公开发行股数是多少？")
+
+    assert answer.answer_type == "refusal"
+    assert calls["n"] == 2  # the SDK's own retry, and nothing more
+    assert answer.tokens.input == 2 * STUB_USAGE["input_tokens"]  # both requests were still billed

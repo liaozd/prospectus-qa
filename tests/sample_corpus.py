@@ -21,6 +21,55 @@ def line_block(text: str, line: str, source: int | None, kind: BlockKind) -> Can
     return CanonicalBlock(source=source, kind=kind, ranges=[TextRange(start=start, end=start + len(line))], text=line)
 
 
+def outline_document() -> tuple[ParsedDocument, CanonicalDocument]:
+    """A three-page document shaped like the financial statements of a prospectus.
+
+    The parent company's income statement sits on page 3, two pages after the
+    heading that says it is the parent company's — and nothing on page 3 itself
+    does. That is the case a page's headings exist for.
+    """
+    pages: list[list[tuple[BlockKind, str]]] = [
+        [
+            (BlockKind.TITLE, "第九节 财务会计信息"),
+            (BlockKind.TITLE, "一、发行人最近三年主要财务报表"),
+            (BlockKind.TITLE, "（一）合并财务报表"),
+            (BlockKind.TITLE, "合并利润表"),
+            (BlockKind.TEXT, "营业收入 48,902.67 36,708.74 18,083.26"),
+        ],
+        [
+            (BlockKind.TITLE, "（二）母公司财务报表"),
+            (BlockKind.TITLE, "资产负债表"),
+            (BlockKind.TEXT, "资产总计 100.00 90.00"),
+        ],
+        [(BlockKind.TEXT, "营业收入 422,334,503.58 367,087,371.75 180,832,631.58")],
+    ]
+    parsed_pages, canonical_pages = [], []
+    for index, blocks in enumerate(pages):
+        page_no, text = index + 1, ""
+        layout: list[ParsedBlock] = []
+        canonical: list[CanonicalBlock] = []
+        for position, (kind, line) in enumerate(blocks):
+            start = len(text)
+            text += line + "\r\n"
+            layout.append(ParsedBlock(kind=kind, text=line, source_type="paragraph_title" if kind is BlockKind.TITLE else "paragraph"))
+            canonical.append(
+                CanonicalBlock(source=position, kind=kind, ranges=[TextRange(start=start, end=start + len(line))], text=line)
+            )
+        parsed_pages.append(ParsedPage(page_no=page_no, blocks=layout))
+        canonical_pages.append(
+            CanonicalPage(page_no=page_no, width_pt=595, height_pt=842, text=text, blocks=canonical)
+        )
+    return (
+        ParsedDocument(
+            doc_id="d", source_file="outline.PDF", parser=ParserInfo(name="mineru", version="4.3.0"),
+            page_count=len(pages), pages=parsed_pages,
+        ),
+        CanonicalDocument(
+            doc_id="d", source_file="outline.PDF", extractor="test", page_count=len(pages), pages=canonical_pages
+        ),
+    )
+
+
 def sample_documents() -> tuple[ParsedDocument, CanonicalDocument]:
     """A two-page document: a section with a cross-page table and body text.
 

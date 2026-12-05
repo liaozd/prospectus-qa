@@ -2,18 +2,25 @@
 
 One agent per role, built once per profile and reused for every question; the
 per-question state (which document, what the tools saw) travels in the deps.
-All three roles run with ``output_mode="prompt"`` — the model answers with a
-JSON object that pydantic-ai parses into the structured output — because that
-mode works the same on a small hosted model and on vLLM.
+All three roles use tool output mode: the model returns its structured result
+through pydantic-ai's output tool. (Prompted JSON is not an option on
+flash-class models, which answer a tool-bearing prompt without ever calling a
+tool.)
 
-The specialist carries the four reading tools; every result the tools return is
+The specialist carries the five reading tools; every result the tools return is
 also recorded verbatim into the deps' evidence book, so the pipeline can build
 the evidence pack from what was actually read rather than from the model's
 summary of it. The answerer carries ``calc`` only.
+
+A model's batch of parallel tool calls runs in several threads at once, so the
+deps is written to be safe under that: the knowledge base gives every thread
+its own connection, and the bookkeeping here is dict assignment and
+``list.append``.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -22,7 +29,11 @@ from pydantic_ai import Agent, RunContext
 
 from ..llm.client import ModelClients
 from ..storage.kb import KnowledgeBase
-from .tools import list_section, read_page, read_table, search_doc
+from .tools import find_sections, list_section, page_headings, read_page, read_table, search_doc
+
+RESULT_LOG_LIMIT = 400
+"""How much of a tool's return the specialist's log keeps, per call."""
+TABLE_ROWS_CHARS = 800
 
 
 class SpecialistReport(BaseModel):
@@ -64,8 +75,19 @@ class EvidenceEntry:
     page_no: int
     text: str
     """The canonical page text of the block — the only text a citation may quote."""
+    section: str = ""
+    """The headings above the block's page, nearest last: what the block is part of."""
     rows: str | None = None
     """Parsed table rows as the tool showed them; context for the answerer, never quotable."""
+
+
+def _digest(value: object, limit: int = RESULT_LOG_LIMIT) -> str:
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+    return text[:limit]
+
+
+def _context(headings: list[dict]) -> str:
+    return " › ".join(heading["title"] for heading in headings)
 
 
 @dataclass
@@ -84,10 +106,14 @@ class SpecialistDeps:
         if current is None or (entry.rows and not current.rows):
             self.evidence[entry.span] = entry
 
-    def tool_hit(self, tool: str, **fields) -> None:
-        self.log.append({"tool": tool, **fields})
+    def tool_hit(self, tool: str, result: object = None, **fields) -> None:
+        """Log one tool call; ``result`` is kept as a digest for the trace."""
+        entry: dict = {"tool": tool, **fields}
+        if result is not None:
+            entry["result"] = _digest(result)
+        self.log.append(entry)
 
-    def _block_entry(self, page_no: int, block_no: int) -> EvidenceEntry | None:
+    def _block_entry(self, page_no: int, block_no: int, *, section: str = "") -> EvidenceEntry | None:
         """The full canonical text of one block, or None when it carries none."""
         row = self.kb.connection.execute(
             "SELECT kind, text FROM blocks WHERE doc_id = ? AND page_no = ? AND block_no = ?",
@@ -95,115 +121,148 @@ class SpecialistDeps:
         ).fetchone()
         if row is None or not (row[1] or "").strip():
             return None
-        return EvidenceEntry(span=f"{self.doc_id}:{page_no}:{block_no}", kind=row[0], page_no=page_no, text=row[1])
+        return EvidenceEntry(
+            span=f"{self.doc_id}:{page_no}:{block_no}", kind=row[0], page_no=page_no, text=row[1], section=section
+        )
 
     def search_hits(self, query: str) -> dict:
         hits = search_doc(self.kb, self.doc_id, query)
-        self.tool_hit("search_doc", query=query, hits=len(hits))
+        contexts: dict[int, str] = {}
         for hit in hits:
+            if hit.page_no not in contexts:
+                contexts[hit.page_no] = _context(page_headings(self.kb, self.doc_id, hit.page_no))
             # The snippet is the model's reading budget; the evidence book records
             # the whole block, so a citation and the answerer see the full text.
+            entry = self._block_entry(hit.page_no, hit.block_no, section=contexts[hit.page_no])
             self.record(
-                self._block_entry(hit.page_no, hit.block_no)
+                entry
                 or EvidenceEntry(
-                    span=f"{hit.doc_id}:{hit.page_no}:{hit.block_no}",
-                    kind="text",
-                    page_no=hit.page_no,
-                    text=hit.text,
+                    span=f"{hit.doc_id}:{hit.page_no}:{hit.block_no}", kind="text", page_no=hit.page_no,
+                    text=hit.text, section=contexts[hit.page_no],
                 )
             )
-        return {
-            "hits": [
-                {"span": f"{hit.doc_id}:{hit.page_no}:{hit.block_no}", "text": hit.text}
-                for hit in hits
+        payload = {"hits": [{"span": f"{hit.doc_id}:{hit.page_no}:{hit.block_no}", "text": hit.text} for hit in hits]}
+        self.tool_hit("search_doc_tool", payload, query=query, hits=len(hits))
+        return payload
+
+    def find_section(self, title: str) -> dict:
+        matches = find_sections(self.kb, self.doc_id, title)
+        payload = {
+            "matches": [
+                {"section_no": item.section_no, "title": item.title, "level": item.level, "page_no": item.page_no}
+                for item in matches
             ]
         }
+        self.tool_hit("find_section_tool", payload, title=title, matches=len(matches))
+        return payload
 
     def read(self, page_no: int, start_block: int) -> dict:
         slice_ = read_page(self.kb, self.doc_id, page_no, start_block=start_block)
-        self.tool_hit("read_page", page_no=page_no, start_block=start_block, blocks=len(slice_.blocks))
+        context = _context(slice_.context)
         for block in slice_.blocks:
-            span = block["span"]
             self.record(
-                EvidenceEntry(
-                    span=f"{span['doc_id']}:{span['page_no']}:{span['block_no']}",
-                    kind=block["kind"],
-                    page_no=page_no,
-                    text=block["text"],
-                )
+                EvidenceEntry(span=block["span"], kind=block["kind"], page_no=page_no, text=block["text"], section=context)
             )
-        return {
+        payload = {
             "page_no": slice_.page_no,
             "printed_page": slice_.printed_label,
+            "context": slice_.context,
             "blocks": slice_.blocks,
             "next_block": slice_.next_block,
         }
+        self.tool_hit("read_page_tool", payload, page_no=page_no, start_block=start_block, blocks=len(slice_.blocks))
+        return payload
 
     def table(self, table_no: int, keyword: str | None) -> dict:
         rows = read_table(self.kb, self.doc_id, table_no, keyword=keyword)
-        self.tool_hit("read_table", table_no=table_no, keyword=keyword, rows=len(rows.rows))
-        row_text = "\n".join(",".join(row["cells"]) for row in rows.rows)[:800]
+        row_text = "\n".join(" | ".join(row["cells"]) for row in rows.rows)[:TABLE_ROWS_CHARS]
         # The KB links a logical table to its head block only; the head span is
         # what a citation of this table points at.
         head = self.kb.connection.execute(
             "SELECT page_no, block_no, text FROM blocks WHERE doc_id = ? AND table_no = ? LIMIT 1",
             (self.doc_id, table_no),
         ).fetchone()
-        head_span = None
+        head_span, context = None, []
         if head is not None:
             head_span = f"{self.doc_id}:{head[0]}:{head[1]}"
+            context = page_headings(self.kb, self.doc_id, head[0])
             self.record(
                 EvidenceEntry(
-                    span=head_span,
-                    kind="table",
-                    page_no=head[0],
-                    text=head[2] or "",
-                    rows=row_text,
+                    span=head_span, kind="table", page_no=head[0], text=head[2] or "",
+                    rows=row_text, section=_context(context),
                 )
             )
-        return {
+        payload = {
             "span_of_table_head": head_span,
+            "context": context,
             "pages": rows.pages,
             "header": rows.header,
             "rows": rows.rows,
             "total_rows": rows.total_rows,
             "truncated": rows.truncated,
         }
+        self.tool_hit("read_table_tool", payload, table_no=table_no, keyword=keyword, rows=len(rows.rows))
+        return payload
 
     def section(self, section_no: int) -> dict:
         listing = list_section(self.kb, self.doc_id, section_no)
-        self.tool_hit("list_section", section_no=section_no, items=len(listing.items))
-        return {
-            "items": [
-                {"section_no": item.section_no, "title": item.title, "level": item.level, "page_no": item.page_no}
-                for item in listing.items
-            ],
-            "truncated": listing.truncated,
-        }
+        titles = {item.section_no: item.title for item in listing.items}
+        parents = {item.section_no: item.parent for item in listing.items}
+        items = []
+        for item in listing.items:
+            span = None
+            if item.block_no is not None:
+                span = item.span
+                # A heading is quotable evidence in its own right: a list of
+                # risk categories is a list of section titles.
+                entry = self._block_entry(item.page_no, item.block_no, section=_above(item.section_no, titles, parents))
+                if entry is not None:
+                    self.record(entry)
+            items.append(
+                {"section_no": item.section_no, "title": item.title, "level": item.level, "page_no": item.page_no, "span": span}
+            )
+        payload = {"items": items, "truncated": listing.truncated}
+        self.tool_hit("list_section_tool", payload, section_no=section_no, items=len(items))
+        return payload
+
+
+def _above(section_no: int, titles: dict[int, str], parents: dict[int, int | None]) -> str:
+    """The titles of a listed section's ancestors, from the top down to its parent."""
+    names: list[str] = []
+    parent = parents.get(section_no)
+    while parent is not None and parent in titles:
+        names.append(titles[parent])
+        parent = parents.get(parent)
+    return " › ".join(reversed(names))
 
 
 def register_specialist_tools(agent: Agent[SpecialistDeps, SpecialistReport]) -> Agent[SpecialistDeps, SpecialistReport]:
-    """Bind the four reading tools of the KB to an agent with SpecialistDeps."""
+    """Bind the five reading tools of the KB to an agent with SpecialistDeps."""
 
     @agent.tool
     def search_doc_tool(ctx: RunContext[SpecialistDeps], query: str) -> dict:
-        """Search the current prospectus for passages matching the query."""
+        """Search the prospectus's body text for a keyword of 3-6 characters; returns up to 5 passages with their spans. Headings and tables are not searched: find_section locates a chapter, read_page shows a page's tables."""
         return ctx.deps.search_hits(query)
 
     @agent.tool
+    def find_section_tool(ctx: RunContext[SpecialistDeps], title: str) -> dict:
+        """Find sections whose title contains the keyword (such as 风险因素, 发行概况, 利润表); returns each match's section_no, title and page."""
+        return ctx.deps.find_section(title)
+
+    @agent.tool
+    def list_section_tool(ctx: RunContext[SpecialistDeps], section_no: int) -> dict:
+        """List a section and all its sub-headings with their pages and spans; section_no comes from find_section."""
+        return ctx.deps.section(section_no)
+
+    @agent.tool
     def read_page_tool(ctx: RunContext[SpecialistDeps], page_no: int, start_block: int = 0) -> dict:
-        """Read one PDF page's text blocks, in reading order, from start_block on."""
+        """Read one PDF page's blocks in reading order from start_block on, with the headings above the page; table blocks carry the table_no that read_table needs."""
         return ctx.deps.read(page_no, start_block)
 
     @agent.tool
     def read_table_tool(ctx: RunContext[SpecialistDeps], table_no: int, keyword: str = "") -> dict:
-        """Read a table's rows; keyword filters rows containing it."""
+        """Read a table's rows by table_no; keyword keeps only the rows containing it."""
         return ctx.deps.table(table_no, keyword or None)
-
-    @agent.tool
-    def list_section_tool(ctx: RunContext[SpecialistDeps], section_no: int) -> dict:
-        """List a section's own heading and its sub-headings with their pages."""
-        return ctx.deps.section(section_no)
 
     return agent
 

@@ -215,8 +215,10 @@ async def evaluate(model_name: str) -> ModelResult:
     try:
         agent = build_agent(model_name)
         # One cheap request first: a model without quota fails here and is skipped.
-        # The structured output needs a complete tool call, so the cap cannot be tiny.
-        await agent.run("回复：好", model_settings=ModelSettings(max_tokens=256), retries=0)
+        # The cap must leave room for models that think before answering even with
+        # the thinking switch set (the probe carries the same extra_body).
+        probe = ModelSettings(max_tokens=1024, **({"extra_body": SETTINGS["extra_body"]} if "extra_body" in SETTINGS else {}))
+        await agent.run("回复：好", model_settings=probe, retries=0)
     except Exception as exc:  # noqa: BLE001 - any failure means the model cannot be compared
         outcome.error = str(exc).split("\n")[0][:160]
         return outcome

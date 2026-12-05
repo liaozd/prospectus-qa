@@ -100,10 +100,10 @@ uv run python -m prospectus_qa data ensure --repair
 
 | profile | 对话模型 | 向量模型 | 权重是否公开 | 用途 |
 |---|---|---|---|---|
-| `dashscope` | `qwen4-35b-a3b`（阿里云百炼托管） | `BAAI/bge-m3`（本地） | 是：`Qwen/Qwen4-35B-A3B`，Apache-2.0 | 开发期，没有 GPU 的机器 |
+| `dashscope` | `qwen3.7-flash`（阿里云，按量付费） | `BAAI/bge-m3`（本地） | **否**：API 专供，Qwen 未发布 3.7 系权重 | 开发期，没有 GPU 的机器 |
 | `local` | `Qwen/Qwen3-14B-AWQ`（vLLM，本地） | `BAAI/bge-m3`（本地） | 是，Apache-2.0 | 目标机，RTX 4060 Ti 16GB |
 
-切换 profile：修改 `active_profile`，或设置环境变量 `PROSPECTUS_QA_LLM_PROFILE`。接入地址同样可不改文件直接换：`PROSPECTUS_QA_LLM_CHAT_BASE_URL` 与 `PROSPECTUS_QA_LLM_EMBED_BASE_URL` 会覆盖 `models.yaml` 里所有 profile 的对应地址。托管模型已选定 qwen4-35b-a3b：其余五个开源候选因账号“仅使用免费额度”模式在两个端点上均 403，无法参与对比（开通后可用 `scripts/spike_model_selection.py` 补跑），依据见 `docs/spikes.md`。
+切换 profile：修改 `active_profile`，或设置环境变量 `PROSPECTUS_QA_LLM_PROFILE`。接入地址同样可不改文件直接换：`PROSPECTUS_QA_LLM_CHAT_BASE_URL` 与 `PROSPECTUS_QA_LLM_EMBED_BASE_URL` 会覆盖 `models.yaml` 里所有 profile 的对应地址。托管模型由用户按价格选定 qwen3.7-flash：与 qwen4-35b-a3b（可自部署，Apache-2.0）的对比是 6/10 对 8–9/10 的解题率，结构化输出较弱，由确定性闸门兜底；对比数据见 `docs/spikes.md`。
 
 ## 开发命令
 

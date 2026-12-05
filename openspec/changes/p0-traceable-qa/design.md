@@ -82,7 +82,8 @@
 
 ### D5 存储：单个 SQLite 文件
 
-- **选择**：知识库是一个 SQLite 文件。表包括 docs、pages、blocks、tables、table_rows、sections、chunks。全文检索用 FTS5 的 trigram 分词，向量索引用 sqlite-vec。开发机上可以关闭向量索引，只走词法检索。
+- **选择**：知识库是一个 SQLite 文件（`ingest/kb.py`）。表包括 docs、pages、blocks、tables、table_rows、sections、chunks。全文检索用 FTS5 的 trigram 分词，向量索引用 sqlite-vec。开发机上可以关闭向量索引，只走词法检索。
+- **实现要点**：块的 span 标识是 `(doc_id, page_no, block_no)`，字符区间以 JSON 随行保存，引用只从单个区间复制并用 `pages.text` 逐字校验（东微 4185 个区间全部通过）。表块通过 `tables.table_no` 链接到逻辑表：只有逻辑表的头碎片带编号，被合并的续片为空。`chunks` 只收正文类块（页眉、页码、目录条目与表格不进检索），FTS 索引存规范化文本（与 D3 同一函数），查询词也规范化后再 MATCH，所以被换行切断的词（如“超级结MOSFET”）能命中；`chunks` 表保存原文供引用。建表语句全部 `IF NOT EXISTS`，替换文档时先清该文档的 FTS 行再级联删除（FTS 不是内容关联表，不会随 CASCADE 清理）。写入按文档一个事务，重建同样输入得到相同内容（有单测断言）。
 - **理由**：零服务部署，一个文件就能分发，最符合"一键复现"。语料约十万量级的 chunk，而检索范围限定在单份文档内，扫描量很小。
 - **备选**：Chroma 或 Qdrant。多一个要运维的服务，在这个数据量下没有收益。
 

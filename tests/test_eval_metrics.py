@@ -16,7 +16,7 @@ from prospectus_qa.eval.metrics import (
     refusal_pr,
 )
 
-GOLD_BASE = {"reviewed": True, "subset": "official"}
+GOLD_BASE = {"reviewed": True, "subset": "official", "route": "doc"}
 
 
 def gold(**overrides) -> GoldItem:
@@ -223,8 +223,11 @@ def test_the_comparison_table_prints_missing_values_as_dashes() -> None:
     }
     table = format_comparison(rows)
     first, second = table.split("\n\n")
-    assert "| default | 38 | 0.917 | – | 1.000 | P 1.000 / R 0.750 | 12346 | 40000 | 100000 | 5000 | 0.1234 |" in first
-    assert "| no_verifier | 38 | – | 0.900 | – | P – / R – | – | – | 0 | 0 | – |" in first
+    assert (
+        "| default | 38 | 0.917 | – | 1.000 | – | – | P 1.000 / R 0.750 | 12346 | 40000 | 100000 | 5000 | 0.1234 |"
+        in first
+    )
+    assert "| no_verifier | 38 | – | 0.900 | – | – | – | P – / R – | – | – | 0 | 0 | – |" in first
     assert "| default | stub | stub-model | auto | on | off | – | c70aceb |" in second
     assert "| no_verifier | – | – | – | – | – | – | – |" in second
 
@@ -239,3 +242,160 @@ def test_a_report_states_its_run_and_how_it_was_scored() -> None:
     assert payload["run"] == {"profile": "stub"} and payload["evaluation"] == {"gold": []}
     assert compare_reports({"a": report})["a"]["run"]["profile"] == "stub"
     assert isinstance(report, Report)
+
+
+# --- P1 tasks 6.2 / 6.3: SQL provenance by read-only replay, the route dimension ---
+
+import sqlite3
+
+from prospectus_qa.eval.metrics import (
+    PROVENANCE_CORRECT,
+    PROVENANCE_FAILED,
+    PROVENANCE_MISMATCH,
+    PROVENANCE_MISSING,
+    sql_provenance,
+)
+
+HOLDINGS = '"基金股票持仓明细"'
+COUNT_OF_PINGAN = f"SELECT count(*) AS n FROM {HOLDINGS} WHERE \"股票名称\" = '平安银行'"
+
+
+@pytest.fixture
+def holdings_db(tmp_path):
+    """The linking tests' miniature dataset database: 平安银行 ×3, 平安银行A ×1 under 000001."""
+    from test_agent_linking import _write_dataset_db
+
+    path = tmp_path / "数据.db"
+    _write_dataset_db(path)
+    return path
+
+
+def db_gold(**overrides) -> GoldItem:
+    fields = {
+        **GOLD_BASE,
+        "question_id": "s31",
+        "question": "平安银行有几条持仓记录？",
+        "category": "number",
+        "answer": "3 条",
+        "value": 3.0,
+        "unit": None,
+        "route": "sql",
+        "check_sql": COUNT_OF_PINGAN,
+    }
+    fields.update(overrides)
+    return GoldItem(**fields)
+
+
+def db_answer(value: float = 3.0, sql: str | None = COUNT_OF_PINGAN, route: str = "sql") -> Answer:
+    return Answer(
+        question_id="s31",
+        answer=f"{value:g} 条。",
+        answer_type="number",
+        value=AnswerValue(number=value),
+        sql=sql,
+        route=route,
+        latency_ms=100,
+        tokens={"input": 10, "output": 1},
+    )
+
+
+class TestSqlProvenance:
+    def test_a_query_reading_the_gold_numbers_is_correct(self, holdings_db) -> None:
+        # another alias, so no column is shared: the number it read is the gold query's number
+        query = f"SELECT count(*) AS cnt FROM {HOLDINGS} WHERE \"股票名称\" = '平安银行'"
+        assert sql_provenance(sqlite3.connect(holdings_db), query, db_gold(), db_answer(sql=query)) == PROVENANCE_CORRECT
+
+    def test_a_query_reading_other_numbers_is_a_mismatch(self, holdings_db) -> None:
+        query = f"SELECT count(*) AS n FROM {HOLDINGS} WHERE \"股票代码\" = '000001'"  # 4: counts 平安银行A too
+        connection = sqlite3.connect(holdings_db)
+        assert sql_provenance(connection, query, db_gold(), db_answer(value=4, sql=query)) == PROVENANCE_MISMATCH
+        # a shared column is compared row for row, as a multiset
+        grouped = f'SELECT "股票名称", count(*) AS n FROM {HOLDINGS} GROUP BY "股票名称"'
+        assert sql_provenance(connection, grouped, db_gold(), db_answer(sql=grouped)) == PROVENANCE_MISMATCH
+
+    def test_a_query_that_breaks_the_rules_or_is_absent(self, holdings_db) -> None:
+        connection = sqlite3.connect(holdings_db)
+        write = f'UPDATE {HOLDINGS} SET "市值" = 0'
+        assert sql_provenance(connection, write, db_gold(), db_answer(sql=write)) == PROVENANCE_FAILED
+        assert sql_provenance(connection, "   ", db_gold(), db_answer(sql="   ")) == PROVENANCE_MISSING
+        assert sql_provenance(connection, None, db_gold(), db_answer(sql=None)) == PROVENANCE_MISSING
+
+    def test_without_a_check_sql_the_result_must_hold_the_gold(self, holdings_db) -> None:
+        connection = sqlite3.connect(holdings_db)
+        per_name = f'SELECT "股票名称", count(*) AS n FROM {HOLDINGS} WHERE \"股票代码\" = \'000001\' GROUP BY "股票名称"'
+        item = db_gold(check_sql=None)
+        assert sql_provenance(connection, per_name, item, db_answer(sql=per_name)) == PROVENANCE_CORRECT
+        # a money gold is sought under every money unit: 1 元 is 0.0001 万元
+        small = db_gold(check_sql=None, value=0.0001, unit="万元")
+        biggest = f'SELECT min("市值") FROM {HOLDINGS} WHERE "股票名称" = \'平安银行\''
+        assert sql_provenance(connection, biggest, small, db_answer(value=0.0001, sql=biggest)) == PROVENANCE_CORRECT
+        # a list gold needs each item among the cells
+        listing = db_gold(check_sql=None, category="list", value=None, items=["平安银行", "平安银行A"], answer="")
+        names = f'SELECT DISTINCT "股票名称" FROM {HOLDINGS} WHERE "股票代码\" = \'000001\''
+        assert sql_provenance(connection, names, listing, db_answer(sql=names)) == PROVENANCE_CORRECT
+
+    def test_an_empty_database_is_judged_like_any_other_result(self, holdings_db) -> None:
+        connection = sqlite3.connect(holdings_db)
+        nobody = f"SELECT count(*) AS n FROM {HOLDINGS} WHERE \"股票名称\" = \'不存在的银行\'"
+        refusal = db_gold(category="refusal", value=None, answer="数据库中无该记录。", check_sql=nobody)
+        assert sql_provenance(connection, nobody, refusal, db_answer(sql=nobody)) == PROVENANCE_CORRECT
+        assert sql_provenance(connection, COUNT_OF_PINGAN, refusal, db_answer(sql=COUNT_OF_PINGAN)) == PROVENANCE_MISMATCH
+
+    def test_a_right_number_with_an_unrelated_query_is_reported_as_such(self, holdings_db) -> None:
+        wrong_query = f'SELECT max("市值") FROM {HOLDINGS}'
+        report = evaluate([db_answer(sql=wrong_query)], [db_gold()], dataset_db=holdings_db)
+        verdict = report.questions[0]
+        assert verdict.number_correct is True and verdict.route_correct is True
+        assert verdict.provenance == PROVENANCE_MISMATCH
+        assert report.overall.number_accuracy == 1.0
+        assert report.overall.number_right_provenance_wrong == 1
+        block = report.as_dict()["overall"]["provenance"]
+        assert block == {"total": 1, "correct": 0, "accuracy": 0.0, "number_right_provenance_wrong": 1}
+
+    def test_without_a_database_the_provenance_is_not_judged(self) -> None:
+        report = evaluate([db_answer()], [db_gold()])
+        assert report.questions[0].provenance is None
+        assert report.as_dict()["overall"]["provenance"] == {
+            "total": 0, "correct": 0, "accuracy": None, "number_right_provenance_wrong": 0
+        }
+
+
+class TestRouteDimension:
+    def test_the_report_groups_by_route_and_scores_the_route_taken(self, holdings_db) -> None:
+        golds = [gold(question_id="q3", route="doc"), db_gold(), db_gold(question_id="s33")]
+        answers = [
+            answer(question_id="q3", route="doc"),  # the document question, on the doc route as the gold says
+            db_answer(),  # s31 on sql, its query proves the number
+            Answer(  # s33 answered from the document instead of the database: another route, no query
+                question_id="s33",
+                answer="3 条。",
+                answer_type="number",
+                value=AnswerValue(number=3.0),
+                route="doc",
+                citations=[{"doc_id": "d", "pdf_page": 1, "printed_page": "1", "quote": "三"}],
+            ),
+        ]
+        report = evaluate(answers, golds, dataset_db=holdings_db)
+
+        assert set(report.by_route) == {("official", "doc"), ("official", "sql"), ("all", "doc"), ("all", "sql")}
+        payload = report.as_dict()
+        assert set(payload["by_route"]) == {"official/doc", "official/sql", "all/doc", "all/sql"}
+        assert payload["by_route"]["official/sql"]["count"] == 2
+        assert payload["overall"]["route_accuracy"] == 2 / 3
+        # both sql golds are judged for provenance (also the one answered elsewhere); one is proven
+        assert report.overall.provenance_total == 2 and report.overall.provenance_correct == 1
+        assert report.questions[0].provenance is None  # a document question has no query to replay
+        assert compare_reports({"a": report})["a"]["route_accuracy"] == 2 / 3
+
+    def test_citations_of_a_hybrid_answer_are_still_document_citations(self) -> None:
+        # without a knowledge base nothing is checked; with one, a hybrid answer's
+        # citations go through the same page test as a doc answer's
+        hybrid = db_gold(route="hybrid", check_sql=None)
+        cited = db_answer(
+            sql=f'SELECT count(*) AS n FROM {HOLDINGS} WHERE \"股票名称\" = \'平安银行\'', route="hybrid"
+        )
+        cited.citations = [{"doc_id": "d", "pdf_page": 1, "printed_page": "1", "quote": "三"}]
+        report = evaluate([cited], [hybrid])
+        verdict = report.questions[0]
+        assert verdict.citations_total is None  # no knowledge base: the citation check is skipped
+        assert verdict.provenance is None and verdict.route_correct is True

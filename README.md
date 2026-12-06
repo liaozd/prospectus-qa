@@ -174,23 +174,30 @@ uv run python run.py --input questions/sql_smoke.jsonl --output /tmp/sql_smoke.j
 | `category` | `number` / `text` / `list` / `refusal` / `undisclosed` |
 | `answer` | 标准答案的事实表述或拒答措辞，给人读，不参与打分 |
 | `value`、`unit` | 数值题的标准值。`unit` 取 `元`/`万元`/`亿元`/`%`/`股`，计数没有单位时省略 |
+| `alt_values` | 数值题可接受的其他标准值（招股书前后表述不一致时，如管理层分析与资产负债表各给一个数），共用 `unit`；任一命中即判对 |
 | `items`、`aliases` | 列表题的条目，以及每个条目可接受的别名（如简称对应的全称） |
+| `route` | 期望的路由：`doc` / `sql` / `hybrid`；两个来源都答不了的题（未收录）为 `none`，必填 |
+| `check_sql` | 数据库题（`sql` / `hybrid`）的核对 SQL，可选。预测 SQL 的溯源以它在只读库上的结果为基准 |
 | `citation_pages` | 引用允许落在的 PDF 物理页；为空表示未核对引用页 |
 | `reviewed` | 人工是否已核对。未核对的行照常加载，报告里给出已核对的数量 |
 
-加载器对形状严格：缺字段、内容与类别不符、不是 JSON 的行，都按“文件:行号”报错。现有两个子集：`official.jsonl` 是作业的 8 道自测题，`supplementary.jsonl` 是补充标注的 30 题（数值 12、事实 8、列表 6、未收录 2、未披露 2），每条的数值、条目与引用页都对照 PDF 文本层核过。新增一个子集就是新增一个 `*.jsonl` 文件，命令不需要改。
+加载器对形状严格：缺字段、内容与类别不符、不是 JSON 的行，都按“文件:行号”报错；`none` 路由只用于拒答题，`check_sql` 只属于 `sql` / `hybrid` 题。现有两个子集：`official.jsonl` 是作业的 8 道自测题，`supplementary.jsonl` 是补充标注的 37 题（文档题 30：数值 12、事实 8、列表 6、未收录 2、未披露 2；数据库题 7：点查、聚合计数、双口径行业、空结果拒答、跨表计数、派生涨跌幅，以及一道 hybrid——招股书里的发行数量上限加数据库里的收盘价）。文档题的数值、条目与引用页对照 PDF 文本层核过，数据库题的标准值与核对 SQL 在只读的真实数据库上重放核过。新增一个子集就是新增一个 `*.jsonl` 文件，命令不需要改。
 
 ### 指标
 
 全部取自答案的结构化字段，不看答案文本：
 
-- 数值：相对误差不超过 0.5%（金额先统一换算成元）；
+- 数值：相对误差不超过 0.5%（金额先统一换算成元），gold 的 `alt_values` 任一命中即对；
 - 列表：按条目算 P/R/F1，规范化后精确匹配，别名算命中，同一金标条目至多命中一次；
 - 引用正确率：引文在所标页逐字可寻、且该页在标准页内，按条和按题各报一个；
 - 拒答 P/R：`refusal` 与 `undisclosed` 两类都算“应拒答”；
+- 路由准确率：实际路由与 gold 的 `route` 一致的比例；
+- SQL 溯源：`sql` / `hybrid` 答案的 `sql` 字段用问答同一套只读执行器在数据库上重放。gold 带 `check_sql` 时两条查询都跑，按同名列逐行比对；没有同名列时，预测结果里直接给出标准数值、或它读到的每个数都是核对 SQL 读到的数，也算一致。没有 `check_sql` 时结果里须含标准数值（金额按各货币单位）或列表条目。执行失败、结果不符、答案没带查询分别记 `failed` / `mismatch` / `missing`；
 - 延迟均值与 P95、token 数，以及按价格表换算的成本。
 
-报告按（子集 × 类别）分片，另给一行总览；没配对上的 gold 与答案按题号列出，不悄悄丢弃。
+数值判定与溯源判定分开报告：数值对而溯源不符的题数单独列出（`number_right_provenance_wrong`），不会因为查询不可验证就把数值判错，反之亦然。`sql` 路由的答案不带文档引用，引用指标对它不适用；`hybrid` 的引用照常按文档引用检查。
+
+报告按（子集 × 类别）分片，并按（子集 × 路由）另给一组 `by_route`，另有一行总览；没配对上的 gold 与答案按题号列出，不悄悄丢弃。没有数据库时数据库题的溯源不判（`provenance.total` 为 0），并在标准错误上提示。
 
 ### 一条命令复现
 
@@ -236,12 +243,27 @@ uv run python -m prospectus_qa compare \
   --variant no_verifier=results/dashscope/no_verifier/answers.jsonl \
   -o results/dashscope/compare.json
 
-# 导出 gold 题面（即 run.py 的输入格式）；查看当前生效的 profile
+# 导出 gold 题面（即 run.py 的输入格式），--ids 可只导指定题做定向冒烟
 uv run python -m prospectus_qa questions --subset official
+uv run python -m prospectus_qa questions --subset supplementary --ids s31,s33,s37 -o /tmp/smoke.jsonl
 uv run python -m prospectus_qa profile
 ```
 
-评分命令的公共参数：`--gold-dir`（默认 `questions/gold`）、`--subset`（默认目录下全部 `*.jsonl`）、`--kb`（默认 `ingest.kb_path`；没有知识库时跳过引用检查并提示）。
+评分命令的公共参数：`--gold-dir`（默认 `questions/gold`）、`--subset`（默认目录下全部 `*.jsonl`）、`--kb`（默认 `ingest.kb_path`；没有知识库时跳过引用检查并提示）、`--dataset-db`（默认 `dataset.dir` 下的数据库；只读，用于 SQL 溯源重放）、`--prices` 与 `--model`。
+
+### 路由消融
+
+`ROUTING=doc_only` 关掉数据库路径，回到纯文档行为；它的结果另起目录，可以直接和完整路由并排：
+
+```bash
+make reproduce ROUTING=doc_only
+uv run python -m prospectus_qa compare \
+  --variant auto=results/dashscope/default/answers.jsonl \
+  --variant doc_only=results/dashscope/default_doc_only/answers.jsonl \
+  -o results/dashscope/compare_routing.json
+```
+
+并排表多出两列：路由准确率与 SQL 溯源。`doc_only` 下数据库题（gold 的 `route` 为 `sql` / `hybrid`）路由必然不符，差值就是路由带来的增益。
 
 ### 运行元信息
 

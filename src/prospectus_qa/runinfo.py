@@ -162,6 +162,9 @@ class EvaluationRecord(BaseModel):
     knowledge_base: KnowledgeBaseInfo | None = None
     prices_path: str | None = None
     prices_sha256: str | None = None
+    dataset_db_path: str | None = None
+    """The dataset database the SQL provenance was replayed against; None when
+    no database question was scored."""
     priced_model: str | None = None
     """The model named for pricing. None means each answers file was billed at the
     chat model its own run metadata names — and not priced when it names none."""
@@ -309,6 +312,7 @@ def evaluation_record(
     knowledge_base: KnowledgeBaseInfo | None,
     prices_path: Path | None,
     priced_model: str | None,
+    dataset_db_path: Path | None = None,
 ) -> EvaluationRecord:
     """Assemble the record of one scoring pass."""
     prices_path = Path(prices_path) if prices_path else None
@@ -320,4 +324,5 @@ def evaluation_record(
         prices_path=str(prices_path) if prices_path else None,
         prices_sha256=file_digest(prices_path) if prices_path else None,
         priced_model=priced_model,
+        dataset_db_path=str(dataset_db_path) if dataset_db_path else None,
     )

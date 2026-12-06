@@ -23,6 +23,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 Category = Literal["number", "text", "list", "refusal", "undisclosed"]
+Route = Literal["doc", "sql", "hybrid", "none"]
+DATABASE_ROUTES = ("sql", "hybrid")
+"""Routes whose provenance is a query on the dataset database."""
 
 UNITS = ("元", "万元", "亿元", "%", "股")
 
@@ -38,6 +41,12 @@ class GoldItem(BaseModel):
     answer: str = ""
     """The factual or refusal wording of the standard answer."""
     value: float | None = None
+    alt_values: list[float] = []
+    """Alternative numbers a correct answer may state. A prospectus can
+    contradict itself — the management discussion names one increase, the
+    balance sheet subtracts to another — and a run that derived the figure
+    from the table must not lose the question to the prose. Each shares
+    ``value``'s unit."""
     unit: Literal["元", "万元", "亿元", "%", "股"] | None = None
     items: list[str] = []
     aliases: dict[str, list[str]] = {}
@@ -46,6 +55,12 @@ class GoldItem(BaseModel):
     """The PDF pages a correct citation may point at; empty means unchecked."""
     reviewed: bool = False
     subset: str = ""
+    route: Route
+    """The route a correct run takes: doc, sql, hybrid, or none for an
+    unanswerable question (both sources hold nothing)."""
+    check_sql: str | None = None
+    """A database gold's reference query (P1): read-only on the dataset, and
+    the provenance of a predicted query is judged against its result."""
 
 
 class GoldError(ValueError):
@@ -103,5 +118,14 @@ def _check_category(item: GoldItem, fail) -> None:
             raise fail(f"a {item.category} gold carries no value or items")
         if not item.answer:
             raise fail(f"a {item.category} gold needs the refusal wording in answer")
+    if item.alt_values and item.category != "number":
+        raise fail("alt_values belongs to a number gold")
+    if item.route == "none" and item.category != "refusal":
+        raise fail("a none-route gold is a refusal: neither source can answer it")
+    if item.check_sql is not None:
+        if item.route not in DATABASE_ROUTES:
+            raise fail("check_sql belongs to a sql or hybrid gold")
+        if not item.check_sql.strip():
+            raise fail("check_sql must not be empty")
     if item.unit is not None and item.unit not in UNITS:
         raise fail(f"unit must be one of {'/'.join(UNITS)}")

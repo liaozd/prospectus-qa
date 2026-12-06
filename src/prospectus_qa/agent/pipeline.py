@@ -192,6 +192,11 @@ class QuestionTrace:
         return {key: value for key, value in self.__dict__.items() if value != {} or key == "usage"}
 
 
+DOC_ONLY_REFUSAL = "招股书语料未收录问题所指的公司或内容（本次运行未启用数据库路径），无法回答。"
+"""The doc_only run's refusal: the database side was never consulted, so the
+wording must not claim the company is absent from the corpus alone."""
+
+
 def _refusal(question_id: str, text: str, route: str = "none", sql: str | None = None) -> Answer:
     return Answer(
         question_id=question_id,
@@ -374,7 +379,7 @@ async def answer_question(
         }
         if decision is None:
             _close()
-            return _stamp(_refusal(question_id, "知识库中未收录该公司，无法回答。", route="none"))
+            return _stamp(_refusal(question_id, DOC_ONLY_REFUSAL, route="none"))
 
     entry = registry.lookup(decision.doc_id)
 
@@ -382,7 +387,7 @@ async def answer_question(
         # the ablation: one agent reads and drafts in the same loop; the sql
         # leg (when hybrid) still runs through the SQL specialist
         deps = SpecialistDeps(kb=kb, doc_id=decision.doc_id)
-        prompt = _single_agent_prompt(question, decision.issuer_full)
+        prompt = _single_agent_prompt(question, decision.issuer_full, hybrid=hybrid)
 
         async def single_call(text: str, meter: dict[str, int]):
             return await roles.single_agent.run(
@@ -430,7 +435,7 @@ async def answer_question(
         _close()
         return _stamp(answer)
 
-    prompt = _specialist_prompt(question, decision.issuer_full)
+    prompt = _specialist_prompt(question, decision.issuer_full, hybrid=hybrid)
     held: dict[str, SpecialistDeps] = {}
 
     async def specialist_call(text: str, meter: dict[str, int]):
@@ -743,6 +748,8 @@ async def _draft_answer(
             break  # the sql route's own refusal stands; the query is its proof
 
         failure = _draft_discipline_failure(draft)
+        if failure is None and sql_deps is not None:
+            failure = _sql_side_used_failure(draft, sql_deps, hybrid=doc_mode)
         if failure is None and doc_mode:
             gate_outcome = apply_gate(kb, deps.evidence, draft.cited_spans)
             trace.gate = {
@@ -769,11 +776,12 @@ async def _draft_answer(
             # the ablation: the gate and the deterministic checks are the whole net
             break
 
-        verifier_prompt = (
-            _verifier_prompt(question, draft, gate_outcome.citations)
-            if doc_mode
-            else _sql_verifier_prompt(question, draft, sql_deps)
-        )
+        if sql_deps is None:
+            verifier_prompt = _verifier_prompt(question, draft, gate_outcome.citations)
+        elif doc_mode:
+            verifier_prompt = _hybrid_verifier_prompt(question, draft, gate_outcome.citations, sql_deps)
+        else:
+            verifier_prompt = _sql_verifier_prompt(question, draft, sql_deps)
         verification = await _call(question_id, "verifier", partial(verifier_call, verifier_prompt), usage)
         _book(usage, verification.usage.input_tokens, verification.usage.output_tokens)
         trace.log.extend(_message_events("verifier", verification.all_messages()))
@@ -801,11 +809,11 @@ async def _draft_answer(
     return answer
 
 
-def _single_agent_prompt(question: str, issuer: str) -> str:
+def _single_agent_prompt(question: str, issuer: str, hybrid: bool = False) -> str:
     """The one-agent variant's prompt: read like the specialist, answer like
     the answerer — the handoff the variant removes is the only difference."""
     return (
-        _specialist_prompt(question, issuer)
+        _specialist_prompt(question, issuer, hybrid=hybrid)
         + "\n\n读完证据后不要输出检索结论，直接作答。输出 JSON 字段：\n"
         "answer 直接回答所问；answer_type 用 number/text/list/refusal——答案是数值就用 number 并把数值与单位填进 number/unit"
         "（单位仅限 元/万元/亿元/%/股，万股换算为股），即使题目问了两个数值也用 number，最主要的一个进 number/unit；\n"
@@ -1163,10 +1171,15 @@ def _pack_chars(entry: dict, previous_section: str | None) -> int:
     return sum(len(line) + 1 for line in _entry_lines(entry, previous_section))
 
 
-def _specialist_prompt(question: str, issuer: str) -> str:
+def _specialist_prompt(question: str, issuer: str, hybrid: bool = False) -> str:
+    scope = (
+        "\n本题是文档与数据库的混合题：市场数据（收盘价、行情、持仓等）由数据库一侧的专员负责，"
+        "你只在招股书内检索披露内容，不要在文档里找行情数字。"
+        if hybrid
+        else ""
+    )
     return (
-        f"问题：{question}\n\n"
-        f"发行人：{issuer}（本文档）。\n"
+        f"问题：{question}\n\n发行人：{issuer}（本文档）。{scope}\n"
         "请用工具在本文档中查找回答该问题所需的内容。模型请求预算共 10 次，每次请求可以并行发起多个互不依赖的工具调用：\n"
         "1. 定位：章节级的内容（如 发行概况、风险因素、利润表）先用 find_section 按标题找到 section_no 和页码；"
         "具体事实用 search_doc 检索正文，检索词是 3-6 个字的关键词（如 募集资金、主营业务），不要用整句，不要重复同一关键词；\n"
@@ -1190,8 +1203,10 @@ def _answerer_prompt(question: str, evidence: list[dict], sql_deps: SqlDeps | No
             f"问题：{question}\n请依据以下数据库查询结果作答。要求：\n"
             "1. answer_type：答案是数值就用 number 并填 number 与 unit（单位仅限 元/万元/亿元/%/股）；"
             "答案是条目枚举用 list；查询结果不支持作答时用 refusal；\n"
-            "2. answer 直接回答所问，写明数值的口径（如交易日、报告类型）；cited_spans 留空——数据库侧以 sql 字段溯源；\n"
-            "3. 不要调用 calc——计数与聚合已在 SQL 里完成；结果确实为空或不含所问信息时如实拒答。\n"
+            "2. answer 直接回答所问，写明数值的口径（如交易日、报告期）；列表题的 items 直接取查询结果中的取值原样"
+            "（如「公用事业」），不加口径或列名前缀，口径写进 answer；"
+            "cited_spans 留空——数据库侧以 sql 字段溯源；\n"
+            "3. 不要调用 calc——计数与聚合已在 SQL 里完成，也不要把单一数值发给计算器；结果确实为空或不含所问信息时如实拒答。\n"
             "输出 JSON。\n\n" + _sql_block_text(sql_deps)
         )
     lines: list[str] = []
@@ -1214,7 +1229,8 @@ def _answerer_prompt(question: str, evidence: list[dict], sql_deps: SqlDeps | No
         "cited_spans 只能引用上面列出的 span，原样填写，不加括号或引号；每个 span 都必须给 quote，"
         "从该条目的「页面原文」逐字复制：正文抄包含所用事实的完整句子，表格抄从第一个所用行到最后一个所用行的连续原文，"
         "可以超过一行，不改写，不用逗号连接单元格；\n"
-        "4. 只有当答案所需的数值无法从证据直接得到、必须计算时才调用 calc 工具，不要心算，也不要为验证证据里已有的结果而调用；\n"
+        "4. 只有当答案所需的数值无法从证据直接得到、必须计算时才调用 calc 工具：不要心算，"
+        "不要为验证证据里已有的结果而调用，也不要把单一数值或常量表达式（如「243」「1+1」）发给计算器；\n"
         "5. 若证据显示所问的数值是占位符（如【】）、写明尚未确定，或确实没有所问信息，answer_type 用 refusal，"
         "并在 answer 中说明文中未披露（可写明占位符与预计确定的时间）；\n"
         "6. 证据不足也要给出当前最优草稿，后续会有校验。\n"
@@ -1223,13 +1239,21 @@ def _answerer_prompt(question: str, evidence: list[dict], sql_deps: SqlDeps | No
 
 
 def _sql_rules(sql_deps: SqlDeps) -> str:
-    """The database side's rules for a hybrid draft."""
+    """The database side's rules for a hybrid draft.
+
+    The document rules above demand that every number sit inside a citation;
+    without the explicit waiver the answerer drops the query's value to obey
+    them and the hybrid answer covers only the document side.
+    """
     return (
-        "\n\n数据库查询（本题数据库侧的证据，数值以这里为准）：\n"
+        "\n\n数据库查询（本题数据库侧的证据）：\n"
         + _sql_block_text(sql_deps)
-        + "\n数据库侧不引用文档：cited_spans 留空（溯源在 sql 字段，由代码填写）；"
-        "value 的数值取自查询结果，answer 中写明数值的口径（如交易日、报告期）；"
-        "查询结果含多种口径（如 中信行业分类 与 申万行业分类 两行）时，answer 必须分别写出两种口径的数值。"
+        + "\n本题需要文档与数据库两侧，answer 必须把查询结果给出的数值（注明口径，如交易日、报告期）"
+        "与文档证据给出的结论都写明，缺一不可；\n"
+        "数据库侧数值不受引用覆盖约束——它以 sql 字段溯源（由代码填写），不需要出现在任何引用原文里，"
+        "即使没有引用支撑也要写进 answer；文档侧的数字与事实照旧必须有引用；\n"
+        "列表题的 items 直接取查询结果中的取值原样（如「电力及公用事业」），不加口径或列名前缀，口径写进 answer；"
+        "查询结果含多种口径（如 中信行业分类 与 申万行业分类 两行）时，answer 必须分别写出两种口径。"
     )
 
 
@@ -1258,6 +1282,85 @@ def _sql_verifier_prompt(question: str, draft: Draft, sql_deps: SqlDeps) -> str:
         "只给其中一种即视为不支持；查询结果不含所问信息时也视为不支持。"
         "输出 JSON：supported（true/false）与 reason。不要使用其他知识。"
     )
+
+
+def _hybrid_verifier_prompt(question: str, draft: Draft, citations: list[dict], sql_deps: SqlDeps) -> str:
+    """The hybrid verifier reads both sides: the gate's citations and the query."""
+    quoted = "\n".join(f"- [p{c['pdf_page']}|{c['printed_page']}] {c['quote']}" for c in citations) or "（无）"
+    return (
+        f"问题：{question}\n\n草稿：{draft.answer}\n"
+        f"（number={draft.number}，unit={draft.unit}，items={draft.items}）\n\n"
+        "本题需要文档与数据库两侧，两侧都支持才算支持。\n"
+        f"文档侧引用原文：\n{quoted}\n\n"
+        "数据库查询与结果：\n" + _sql_block_text(sql_deps) + "\n\n"
+        "草稿写到的文档侧数字与事实须能在引用原文中找到（推算同前：四则运算或增长率，推算须正确）；"
+        "查询结果给出的数值与口径须写进草稿——数据库侧数值不需要出现在引用里，缺这半边即视为不支持。"
+        "查询结果含多种口径（如 中信行业分类 与 申万行业分类 两行）时，草稿必须分别写出两种口径。"
+        "输出 JSON：supported（true/false）与 reason。不要使用其他知识。"
+    )
+
+
+def _sql_side_used_failure(draft: Draft, sql_deps: SqlDeps, *, hybrid: bool) -> str | None:
+    """The database side a draft ignored, or None.
+
+    On the hybrid route the query proves half the question: a draft that says
+    "the evidence does not contain it" while the result rows hold the number
+    answered only the document half — one rework demands both sides. On both
+    database routes a list answer's items are the query's values verbatim, not
+    a value with a column name or a classification prefix glued on. Structured
+    checks on the draft's own fields and the stored result; the answer prose is
+    only ever read for the presence of a value, never rewritten.
+    """
+    result = sql_deps.result
+    if result is None or not result.rows or draft.answer_type == "refusal":
+        return None
+    cells = [str(value) for row in result.rows for value in row]
+    if draft.answer_type == "list":
+        # verbatim means the item sits inside a result cell, not merely around one
+        missing = [item for item in draft.items if not any(_cell_in(cell, item) for cell in cells)]
+        if missing:
+            return (
+                "列表条目未直接取自查询结果：" + "、".join(item[:24] for item in missing[:3]) + "。"
+                "items 直接取查询结果中的取值原样，不加口径或列名前缀；口径写进 answer。"
+            )
+        return None
+    if not hybrid:
+        return None  # the sql route's number is checked by its verifier and the provenance replay
+    numbers = [cell for cell in cells if any(character.isdigit() for character in cell)]
+    if numbers and not any(
+        _cell_in(draft.answer, cell) or _equals_number(draft.number, cell) for cell in numbers
+    ):
+        return (
+            f"查询结果给出的数值未写进答案（如 {numbers[0]}）。本题需要两侧："
+            "answer 必须写明查询结果的数值并注明口径——数据库侧数值不需要引用支撑。"
+        )
+    return None
+
+
+def _cell_in(text: str, cell: str) -> bool:
+    """A normalized containment that survives spacing and 2050 vs 2050.0."""
+    cell = cell.strip()
+    if not cell:
+        return False
+    normalized_text = normalize_for_match(text)
+    variants = {cell}
+    try:
+        value = float(cell.replace(",", ""))
+        variants.add(f"{value:g}")
+    except ValueError:
+        pass
+    return any(normalize_for_match(variant) in normalized_text for variant in variants)
+
+
+def _equals_number(number: float | None, cell: str) -> bool:
+    """The draft's own value restates the cell, possibly scaled by its unit."""
+    if number is None:
+        return False
+    try:
+        value = float(cell.replace(",", ""))
+    except ValueError:
+        return False
+    return abs(value - number) <= abs(number) * 0.0005 + 1e-9
 
 
 def _sql_specialist_prompt(question: str, hint: str) -> str:

@@ -273,7 +273,10 @@ def test_profile_prints_the_profile_in_effect(tmp_path, monkeypatch, capsys) -> 
 
 
 def _gold_line(qid: str) -> str:
-    return json.dumps({"question_id": qid, "question": f"题 {qid}", "category": "text", "answer": "答案"}, ensure_ascii=False) + "\n"
+    return json.dumps(
+        {"question_id": qid, "question": f"题 {qid}", "category": "text", "answer": "答案", "route": "doc"},
+        ensure_ascii=False,
+    ) + "\n"
 
 
 def test_the_questions_of_a_run_come_from_the_gold_files(tmp_path, capsys) -> None:
@@ -414,3 +417,16 @@ profiles:
     assert "sk-live-secret-value" not in text
     assert "password" not in text and "hidden-query" not in text
     assert "run metadata:" in capsys.readouterr().out
+
+
+def test_questions_export_can_be_narrowed_by_ids(tmp_path, capsys) -> None:
+    gold = tmp_path / "gold"
+    gold.mkdir()
+    (gold / "official.jsonl").write_text(_gold_line("q1") + _gold_line("q2"), encoding="utf-8")
+    (gold / "supplementary.jsonl").write_text(_gold_line("s31"), encoding="utf-8")
+
+    out = tmp_path / "smoke.jsonl"
+    assert manage_main(["questions", "--gold-dir", str(gold), "--ids", "s31,q2", "-o", str(out)]) == 0
+    assert read_questions(out) == [("q2", "题 q2"), ("s31", "题 s31")]  # gold file order kept
+    assert manage_main(["questions", "--gold-dir", str(gold), "--ids", "q9"]) == 1
+    assert "no gold question with id: q9" in capsys.readouterr().err

@@ -254,9 +254,11 @@ class TestDocOnlyVariant:
         answer = asyncio.run(
             _ask("股票002244在20191220日期中的收盘价是多少", roles, registry, dataset_db, _resolver([BINHAI]))
         )
-        # P0 behavior: not a registry issuer, so it refuses before any model call
+        # P0 behavior: not a registry issuer, so it refuses before any model call —
+        # and the wording does not claim the corpus alone lacks it
         assert answer.answer_type == "refusal"
         assert answer.route == "none"
+        assert "未启用数据库路径" in answer.answer
 
     def test_doc_only_answers_the_corpus_question_through_the_document(
         self, dataset_db: Path, registry: Registry, sample_kb
@@ -536,7 +538,7 @@ class TestDraftDiscipline:
         self, dataset_db: Path, registry: Registry
     ) -> None:
         broken = {
-            "answer": '["中信行业分类：电力及公用事业", "申万行业分类：公用事业"]',
+            "answer": '["中信行业分类：公用事业", "申万行业分类：公用事业"]',
             "answer_type": "list",
             "number": None,
             "unit": None,
@@ -544,12 +546,13 @@ class TestDraftDiscipline:
             "cited_spans": [],
             "confidence": 0.8,
         }
-        fixed = dict(broken, answer="中信行业分类：电力及公用事业；申万行业分类：公用事业。",
-                     items=["中信行业分类：电力及公用事业", "申万行业分类：公用事业"])
+        # the reworked items are the query's own values, verbatim — no prefixes
+        fixed = dict(broken, answer="中信行业分类下为公用事业；申万行业分类下亦为公用事业。",
+                     items=["公用事业", "公用事业"])
         roles = _roles(
             sql_script=[
-                {"__tool__": ("run_sql_tool", {"query": "SELECT 1"})},
-                {"found": True, "sql": "SELECT 1", "notes": ""},
+                {"__tool__": ("run_sql_tool", {"query": "SELECT '公用事业' AS 一级行业名称 UNION ALL SELECT '公用事业'"})},
+                {"found": True, "sql": "SELECT 一级行业名称 FROM 行业划分表", "notes": ""},
             ],
             answerer_script=[broken, fixed],
             verifier_script=[SUPPORTED],
@@ -588,3 +591,95 @@ class TestDraftDiscipline:
         )
         assert answer.answer_type == "refusal"
         assert "仍未满足输出纪律" in answer.answer
+
+
+class TestHybridBothSides:
+    """6.5 复盘：hybrid 草稿不得只答文档一半，sql 列表条目须原样取值。"""
+
+    def test_a_hybrid_draft_that_ignores_the_query_is_reworked_to_use_it(
+        self, dataset_db: Path, registry: Registry, sample_kb
+    ) -> None:
+        row = sample_kb.connection.execute(
+            "SELECT text FROM blocks WHERE doc_id = 'd' AND page_no = 2 AND block_no = 2"
+        ).fetchone()
+        quote = row[0][:60]
+        # the s37 shape: the draft covers the document and calls the database side missing
+        half = {
+            "answer": "招股书披露发行 16,844,092 股；收盘价所提供的证据中未包含该信息。",
+            "answer_type": "number",
+            "number": 16_844_092.0,
+            "unit": "股",
+            "items": [],
+            "cited_spans": [{"span": "2:2", "quote": quote}],
+            "confidence": 0.8,
+        }
+        whole = dict(half, answer="招股书披露发行 16,844,092 股；该股票当日收盘价 10.00 元。")
+        roles = _roles(
+            specialist_script=[
+                {"__tool__": ("search_doc_tool", {"query": "募集资金"})},
+                {"found": True, "notes": "要点", "key_spans": ["d:2:2"]},
+            ],
+            sql_script=[
+                {"__tool__": ("run_sql_tool", {"query": "SELECT 10.0 AS 收盘价"})},
+                {"found": True, "sql": "SELECT 10.0 AS 收盘价", "notes": "10 元"},
+            ],
+            answerer_script=[half, whole],
+            verifier_script=[SUPPORTED],
+            router_script=[{"route": "hybrid", "reason": "两者都要"}],
+        )
+        trace = QuestionTrace(question_id="q1")
+        answer = asyncio.run(
+            _ask(
+                "苏州东微半导体002244的收盘价是多少",
+                roles,
+                registry,
+                dataset_db,
+                _resolver([BINHAI]),
+                trace=trace,
+                kb=sample_kb,
+            )
+        )
+        assert answer.route == "hybrid"
+        assert "10.00 元" in answer.answer
+        assert trace.checks and trace.checks[0]["action"] == "rework"
+        assert "查询结果给出的数值未写进答案" in trace.checks[0]["detail"]
+
+    def test_a_prefixed_sql_list_is_reworked_to_verbatim_values(
+        self, dataset_db: Path, registry: Registry
+    ) -> None:
+        prefixed = {
+            "answer": "该股票属于中信行业分类 - 公用事业。",
+            "answer_type": "list",
+            "number": None,
+            "unit": None,
+            "items": ["中信行业分类 - 公用事业", "申万行业分类 - 公用事业"],
+            "cited_spans": [],
+            "confidence": 0.8,
+        }
+        verbatim = dict(
+            prefixed,
+            answer="中信行业分类下为公用事业，申万行业分类下亦为公用事业。",
+            items=["公用事业", "公用事业"],
+        )
+        roles = _roles(
+            sql_script=[
+                {"__tool__": ("run_sql_tool", {"query": "SELECT '公用事业' AS 一级行业名称 UNION ALL SELECT '公用事业'"})},
+                {"found": True, "sql": "SELECT 一级行业名称 FROM 行业划分表", "notes": ""},
+            ],
+            answerer_script=[prefixed, verbatim],
+            verifier_script=[SUPPORTED],
+        )
+        trace = QuestionTrace(question_id="q1")
+        answer = asyncio.run(_ask("股票002244属于哪些一级行业", roles, registry, dataset_db, _resolver([BINHAI]), trace))
+        assert answer.answer_type == "list"
+        assert answer.items == ["公用事业", "公用事业"]
+        assert trace.checks and "列表条目未直接取自查询结果" in trace.checks[0]["detail"]
+
+    def test_hybrid_verifier_prompt_carries_both_sides(self) -> None:
+        from prospectus_qa.agent.pipeline import _hybrid_verifier_prompt
+
+        deps = SqlDeps(db_path=Path("x.db"), sql="SELECT 8.33")
+        citations = [{"pdf_page": 11, "printed_page": "1-1-10", "quote": "发行数量：不超过2,000万股"}]
+        prompt = _hybrid_verifier_prompt("发行上限与收盘价", Draft(answer="2,000 万股", answer_type="number"), citations, deps)
+        assert "文档侧引用原文" in prompt and "不超过2,000万股" in prompt
+        assert "SELECT 8.33" in prompt and "缺这半边即视为不支持" in prompt

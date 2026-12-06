@@ -361,9 +361,12 @@ def register_calc_tool(agent: Agent) -> None:
     @agent.tool_plain
     def calc_tool(expression: str) -> str:
         """Evaluate an arithmetic expression exactly; supports 元/万元/亿元/股/% and growth(cur, base)."""
-        from .calc import CalcError
+        from .calc import CalcError, is_bare_literal
         from .calc import calc as evaluate
 
+        if is_bare_literal(expression):
+            # a value straight off the page: computing it adds a request, not a digit
+            return f"无需计算——这是单一数值，直接使用：{expression.strip()}"
         try:
             return evaluate(expression).display
         except CalcError as exc:

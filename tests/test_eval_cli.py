@@ -23,6 +23,7 @@ def _gold_line(qid: str, reviewed: bool = True) -> str:
         "unit": "元",
         "citation_pages": [],
         "reviewed": reviewed,
+        "route": "doc",
     }
     return json.dumps(record, ensure_ascii=False) + "\n"
 
@@ -192,7 +193,9 @@ def test_a_broken_input_is_one_error_line_not_a_traceback(tmp_path, capsys) -> N
     assert cli.manage_main([*evaluate, "--answers", str(answers)]) == 1
     assert "answers.jsonl:1: not a valid answer" in capsys.readouterr().err
 
-    (gold / "official.jsonl").write_text('{"question_id": "q1", "question": "题", "category": "number"}\n', encoding="utf-8")
+    (gold / "official.jsonl").write_text(
+        '{"question_id": "q1", "question": "题", "category": "number", "route": "doc"}\n', encoding="utf-8"
+    )
     assert cli.manage_main([*evaluate, "--answers", str(tmp_path / "a.jsonl")]) == 1
     assert "official.jsonl:1: a number gold needs value" in capsys.readouterr().err
 

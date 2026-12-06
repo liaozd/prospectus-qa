@@ -1099,7 +1099,7 @@ def test_compare_reports_rows_align() -> None:
     from prospectus_qa.eval.gold import GoldItem
 
     golds = [
-        GoldItem(question_id="q1", question="数值题", category="number", value=100.0, unit="元", reviewed=True)
+        GoldItem(question_id="q1", question="数值题", category="number", value=100.0, unit="元", reviewed=True, route="doc")
     ]
     answers = [
         Answer(

@@ -51,7 +51,7 @@ from prospectus_qa.data.manifest import (
     build_manifest,
     find_problems,
 )
-from prospectus_qa.eval.gold import GoldError, GoldItem, load_gold
+from prospectus_qa.eval.gold import DATABASE_ROUTES, GoldError, GoldItem, load_gold
 from prospectus_qa.eval.metrics import Report, compare_reports, evaluate, format_comparison
 from prospectus_qa.ingest.pipeline import run_ingestion
 from prospectus_qa.ingest.registry import (
@@ -356,6 +356,9 @@ def build_management_parser() -> argparse.ArgumentParser:
     )
     evaluate.add_argument("--kb", type=Path, help="knowledge base for the citation check (default: ingest.kb_path)")
     evaluate.add_argument(
+        "--dataset-db", type=Path, help="dataset database for the SQL provenance replay (default: dataset.dir)"
+    )
+    evaluate.add_argument(
         "--prices", type=Path, help="price table YAML for the cost metric (default: <config-dir>/prices.yaml)"
     )
     evaluate.add_argument(
@@ -383,6 +386,9 @@ def build_management_parser() -> argparse.ArgumentParser:
     )
     compare.add_argument("--kb", type=Path, help="knowledge base for the citation check (default: ingest.kb_path)")
     compare.add_argument(
+        "--dataset-db", type=Path, help="dataset database for the SQL provenance replay (default: dataset.dir)"
+    )
+    compare.add_argument(
         "--prices", type=Path, help="price table YAML for the cost metric (default: <config-dir>/prices.yaml)"
     )
     compare.add_argument(
@@ -401,6 +407,10 @@ def build_management_parser() -> argparse.ArgumentParser:
     )
     questions.add_argument(
         "--subset", help="comma-separated gold subsets to export (default: every *.jsonl of the gold directory)"
+    )
+    questions.add_argument(
+        "--ids",
+        help="comma-separated question_id values to export, e.g. s31,s37 (default: every question of the subsets)",
     )
     questions.add_argument("--config-dir", type=Path, help="directory holding settings.yaml (default: config)")
     questions.add_argument("-o", "--output", type=Path, help="write here instead of stdout")
@@ -639,10 +649,18 @@ def _questions(args: argparse.Namespace) -> int:
     """The gold set's questions as ``run.py`` input.
 
     The gold files are the one source of evaluation questions: deriving the
-    input from them leaves no second copy to drift.
+    input from them leaves no second copy to drift. ``--ids`` narrows the
+    export to a focused smoke without touching the gold files.
     """
     gold_dir = args.gold_dir or Path("questions/gold")
     items, _ = _load_gold(gold_dir, _parse_subsets(args.subset))
+    wanted = _parse_subsets(getattr(args, "ids", None))
+    if wanted is not None:
+        known = {item.question_id for item in items}
+        unknown = [name for name in wanted if name not in known]
+        if unknown:
+            raise ManifestError(f"no gold question with id: {', '.join(unknown)}")
+        items = [item for item in items if item.question_id in set(wanted)]
     lines = [
         json.dumps({"question_id": item.question_id, "question": item.question}, ensure_ascii=False) + "\n"
         for item in items
@@ -668,8 +686,9 @@ def _evaluate(args: argparse.Namespace, config_dir: Path, settings: Settings) ->
     kb = _open_kb(kb_path)
     try:
         prices_path = args.prices or config_dir / "prices.yaml"
-        report = _score(answers_path, gold, kb, prices_path, args.model)
-        report.evaluation = _evaluation_record(files, gold, kb, kb_path, prices_path, args.model)
+        database = _dataset_db(args, settings, gold)
+        report = _score(answers_path, gold, kb, prices_path, args.model, database)
+        report.evaluation = _evaluation_record(files, gold, kb, kb_path, prices_path, args.model, database)
         payload = json.dumps(report.as_dict(), ensure_ascii=False, indent=2, default=str)
     finally:
         if kb is not None:
@@ -700,10 +719,11 @@ def _compare(args: argparse.Namespace, config_dir: Path, settings: Settings) -> 
     kb = _open_kb(kb_path)
     try:
         prices_path = args.prices or config_dir / "prices.yaml"
-        record = _evaluation_record(files, gold, kb, kb_path, prices_path, args.model)
+        database = _dataset_db(args, settings, gold)
+        record = _evaluation_record(files, gold, kb, kb_path, prices_path, args.model, database)
         reports: dict[str, Report] = {}
         for name, answers_path in variants:
-            reports[name] = _score(answers_path, gold, kb, prices_path, args.model)
+            reports[name] = _score(answers_path, gold, kb, prices_path, args.model, database)
             reports[name].evaluation = record
         rows = compare_reports(reports)
     finally:
@@ -798,12 +818,34 @@ def _open_kb(kb_path: Path):
     return KnowledgeBase(kb_path)
 
 
-def _score(answers_path: Path, gold: list[GoldItem], kb, prices_path: Path, model: str | None) -> Report:
+def _dataset_db(args: argparse.Namespace, settings: Settings, gold: list[GoldItem]) -> Path | None:
+    """The dataset database for the SQL provenance replay, or None with a note.
+
+    Only gold on a database route needs it: a document-only gold set is scored
+    in full without any database.
+    """
+    path = Path(args.dataset_db) if getattr(args, "dataset_db", None) else settings.dataset.dir / DATASET_DB_RELATIVE
+    if path.is_file():
+        return path
+    if not any(item.route in DATABASE_ROUTES for item in gold):
+        return None
+    print(
+        f"note: no dataset database at {path}; the SQL provenance of database questions is not judged",
+        file=sys.stderr,
+    )
+    return None
+
+
+def _score(
+    answers_path: Path, gold: list[GoldItem], kb, prices_path: Path, model: str | None, dataset_db: Path | None
+) -> Report:
     """Score one answers file, attaching the run metadata found next to it."""
     run = _run_metadata_of(answers_path)
     # Without a named model the tokens are billed at the chat model the run says it used.
     priced_model = model or (run["chat"]["model"] if run else None)
-    report = evaluate(read_answers(answers_path), gold, kb=kb, prices=prices_path, model=priced_model)
+    report = evaluate(
+        read_answers(answers_path), gold, kb=kb, prices=prices_path, model=priced_model, dataset_db=dataset_db
+    )
     report.run = run
     return report
 
@@ -821,7 +863,9 @@ def _run_metadata_of(answers_path: Path) -> dict | None:
     return load_run_metadata(sidecar).model_dump(mode="json")
 
 
-def _evaluation_record(files, gold: list[GoldItem], kb, kb_path: Path, prices_path: Path, model) -> dict:
+def _evaluation_record(
+    files, gold: list[GoldItem], kb, kb_path: Path, prices_path: Path, model, dataset_db: Path | None = None
+) -> dict:
     """How this scoring pass was done, with each gold file's digest and reviewed share."""
     infos = []
     for name, path in files:
@@ -839,6 +883,7 @@ def _evaluation_record(files, gold: list[GoldItem], kb, kb_path: Path, prices_pa
         knowledge_base=KnowledgeBaseInfo.of(kb_path, kb.counts()) if kb is not None else None,
         prices_path=prices_path if Path(prices_path).is_file() else None,
         priced_model=model,
+        dataset_db_path=str(dataset_db) if dataset_db else None,
     )
     return record.model_dump(mode="json")
 

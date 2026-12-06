@@ -95,3 +95,23 @@ def test_anything_outside_the_whitelist_is_rejected(expression: str) -> None:
 def test_an_empty_query_reports_rather_than_raises_a_type_error() -> None:
     with pytest.raises(CalcError, match="empty expression"):
         calc("")
+
+
+# --- bare literals: a value straight off the page needs no computation (6.5 复盘) ---
+
+from prospectus_qa.agent.calc import is_bare_literal
+
+
+def test_bare_numbers_and_percentages_are_literals() -> None:
+    assert is_bare_literal("243")
+    assert is_bare_literal("70.45%")
+    assert is_bare_literal("(1,234.56)")
+    assert is_bare_literal("2600 万股")
+
+
+def test_real_arithmetic_is_not_a_literal() -> None:
+    assert not is_bare_literal("2600*10000")
+    assert not is_bare_literal("1+1")
+    assert not is_bare_literal("growth(48902.67, 36708.74)")
+    assert not is_bare_literal("")
+    assert not is_bare_literal("20414.58 + 10770.32")

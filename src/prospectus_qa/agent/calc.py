@@ -123,6 +123,26 @@ def calc(expression: str) -> CalcResult:
     return CalcResult(amount.amount, amount.unit or "", format_amount(amount))
 
 
+_BARE_LITERAL = re.compile(
+    r"""^\s*
+        -?\(?\s*\d{1,3}(?:,\d{3})+(?:\.\d+)?\s*\)?     # 1,234 or the accounting (1,234)
+        | -?\(?\s*\d+(?:\.\d+)?\s*\)?                  # 12 or 12.5 or (12)
+        \s*(?:万元|亿元|亿股|万股|元|股|%)?              # an optional unit
+        \s*$""",
+    re.VERBOSE,
+)
+
+
+def is_bare_literal(expression: str) -> bool:
+    """True when the expression is a single number, at most with a unit.
+
+    ``243``, ``70.45%``, ``(1,234.56)`` — nothing to compute, the value is
+    already on the page. ``2600 万股 * 10000`` is real conversion work and
+    stays; ``2600 万股`` alone is a bare literal wearing a unit.
+    """
+    return bool(expression.strip()) and _BARE_LITERAL.match(expression.strip()) is not None
+
+
 @dataclass(frozen=True)
 class _Token:
     kind: str

@@ -1,5 +1,13 @@
 # prospectus-qa 设计说明
 
+## 快速开始
+
+```bash
+uv run python run.py --input questions.jsonl --output answers.jsonl
+```
+
+这是主命令。仓库根目录的 `questions.jsonl` 是输入（默认8道示例题），`answers.jsonl` 是输出。如需运行全部45道测试题（8道示例+37道补充），可从 标准答案集生成：`uv run python -m prospectus_qa questions -o questions.jsonl`。
+
 ## 概述
 
 prospectus-qa 是一个面向中文招股说明书 PDF 的可溯源问答 Agent 系统。输入 JSONL 格式的问题，输出带逐字引用的结构化答案。系统通过三阶段流水线实现：数据录入（PDF → 知识库）、意图路由（文档/数据库/混合）、问答执行（检索 → 作答 → 校验）。
@@ -258,10 +266,10 @@ SQLite 知识库 (kb.py)
 ## 复现命令
 
 ```bash
-# 全量复现（45 道评估题）
+# 全量复现（默认8道示例题，或用 标准答案集生成45道测试题）
 make reproduce
 
-# 只跑 8 道自测题
+# 只跑 8 道示例题
 make reproduce SUBSET=official
 
 # 三个变体并排对比

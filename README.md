@@ -2,7 +2,15 @@
 
 面向招股说明书的可溯源问答 Agent，是“Agent 工程能力考核”题 2 的实现。输入 JSONL 格式的问题，逐行输出带逐字引用的结构化答案。
 
-项目正在按 `openspec/changes/p0-traceable-qa/` 的任务清单开发，本 README 只记录已经可用的部分。
+项目使用 OpenSpec 进行开发管理，详见 `openspec/changes/p0-traceable-qa/`。
+
+## 快速开始
+
+```bash
+uv run python run.py --input questions.jsonl --output answers.jsonl
+```
+
+这是主命令。仓库根目录的 `questions.jsonl` 是输入（默认8道示例题），`answers.jsonl` 是输出。如需运行全部45道测试题（8道示例+37道补充），可从 标准答案集生成：`uv run python -m prospectus_qa questions -o questions.jsonl`。
 
 ## 运行环境
 
@@ -46,8 +54,8 @@ uv sync --project tools/mineru --dry-run    # 对照锁文件审计，应显示�
 
 | 组件 | 内容 | 大小 | 谁需要它 |
 |---|---|---|---|
-| `docs` | 80 份招股说明书 PDF 与主办方解析的 txt | 约 600 MB | 入库与问答 |
-| `questions` | 原比赛的 1000 道初赛题 | 0.1 MB | 自测 |
+| `docs` | 80 份招股说明书 PDF 与提供的 txt | 约 600 MB | 入库与问答 |
+| `questions` | 1000 道示例题 | 0.1 MB | 示例 |
 | `db` | 十张金融表的 SQLite 数据库 | 1.5 GB | 查询数据库的命令 |
 
 `config/dataset_manifest.yaml` 记录每个文件的路径与大小，数据库以外的文件还记录 sha256。下载的文件先写入 `.part` 临时文件，与清单一致后才改成正式文件名，所以中断的下载不会留下看似完整的文件，再次运行会补齐。
@@ -132,7 +140,7 @@ uv run python -m prospectus_qa ingest run --force
 uv run python run.py --input questions.jsonl --output answers.jsonl
 ```
 
-这是作业要求的交付命令，仓库根目录的 `questions.jsonl` 就是它的输入：45 道评估题（8 道自测 + 37 道补充）由 gold 集生成，可随时用 `uv run python -m prospectus_qa questions -o questions.jsonl` 再生。`answers.jsonl` 与它旁边的运行元信息 `answers.run.json` 是运行产物，已被忽略、不入库；元信息（profile、模型、配置摘要、代码版本，见“评估与复现”）让评估报告能说明这些答案是哪次运行、用什么产出的。
+这是主命令，仓库根目录的 `questions.jsonl` 就是它的输入：45 道测试题（8 道示例 + 37 道补充）由 标准答案集生成，可随时用 `uv run python -m prospectus_qa questions -o questions.jsonl` 再生。`answers.jsonl` 与它旁边的运行元信息 `answers.run.json` 是运行产物，已被忽略、不入库；元信息（profile、模型、配置摘要、代码版本，见“评估与复现”）让评估报告能说明这些答案是哪次运行、用什么产出的。
 
 运行前须已完成入库（否则命令会提示先跑 `ingest run`），并已在 `.env` 中配好当前 profile 所需的凭据。每题先经意图路由（P1）：确定性门先行——招股书与数据库都无记录的公司零调用拒答，裸股票代码与基金名直接走数据库查询，其余由一次路由模型调用裁决 doc/sql/hybrid；`--routing doc_only` 可关闭数据库路径，回到纯文档行为。路由依赖实体链接：`uv run python -m prospectus_qa linking build` 从数据库派生"名称↔代码"底表（`artifacts/links/`），并为 80 家发行人起草链接写入 `config/entity_links.yaml`，人工把确认无误的条目标 `reviewed: true` 后问答才采用（重跑生成不覆盖已审条目）。数据集数据库全程只读（`mode=ro` 加连接级授权回调，整轮运行后哈希不变的断言在测试里），SQL 专员产出的最终查询原文写入答案的 `sql` 字段作为溯源；空结果如实拒答并附上证明为空的查询。
 
@@ -170,7 +178,7 @@ uv run python run.py --input questions/sql_smoke.jsonl --output /tmp/sql_smoke.j
 
 ## 评估与复现
 
-### gold 集
+### 标准答案集
 
 `questions/gold/` 下每个 `<子集>.jsonl` 是一个 gold 子集，每行一题：
 
@@ -187,17 +195,17 @@ uv run python run.py --input questions/sql_smoke.jsonl --output /tmp/sql_smoke.j
 | `citation_pages` | 引用允许落在的 PDF 物理页；为空表示未核对引用页 |
 | `reviewed` | 人工是否已核对。未核对的行照常加载，报告里给出已核对的数量 |
 
-加载器对形状严格：缺字段、内容与类别不符、不是 JSON 的行，都按“文件:行号”报错；`none` 路由只用于拒答题，`check_sql` 只属于 `sql` / `hybrid` 题。现有两个子集：`official.jsonl` 是作业的 8 道自测题，`supplementary.jsonl` 是补充标注的 37 题（文档题 30：数值 12、事实 8、列表 6、未收录 2、未披露 2；数据库题 7：点查、聚合计数、双口径行业、空结果拒答、跨表计数、派生涨跌幅，以及一道 hybrid——招股书里的发行数量上限加数据库里的收盘价）。文档题的数值、条目与引用页对照 PDF 文本层核过，数据库题的标准值与核对 SQL 在只读的真实数据库上重放核过。新增一个子集就是新增一个 `*.jsonl` 文件，命令不需要改。
+加载器对形状严格：缺字段、内容与类别不符、不是 JSON 的行，都按“文件:行号”报错；`none` 路由只用于拒答题，`check_sql` 只属于 `sql` / `hybrid` 题。现有两个子集：`official.jsonl` 是作业的 8 道示例题，`supplementary.jsonl` 是补充标注的 37 题（文档题 30：数值 12、事实 8、列表 6、未收录 2、未披露 2；数据库题 7：点查、聚合计数、双口径行业、空结果拒答、跨表计数、派生涨跌幅，以及一道 hybrid——招股书里的发行数量上限加数据库里的收盘价）。文档题的数值、条目与引用页对照 PDF 文本层核过，数据库题的标准值与核对 SQL 在只读的真实数据库上重放核过。新增一个子集就是新增一个 `*.jsonl` 文件，命令不需要改。
 
 ### 指标
 
 全部取自答案的结构化字段，不看答案文本：
 
-- 数值：相对误差不超过 0.5%（金额先统一换算成元），gold 的 `alt_values` 任一命中即对；
+- 数值：相对误差不超过 0.5%（金额先统一换算成元），标准答案集的 `alt_values` 任一命中即对；
 - 列表：按条目算 P/R/F1，规范化后精确匹配，别名算命中，同一金标条目至多命中一次；
 - 引用正确率：引文在所标页逐字可寻、且该页在标准页内，按条和按题各报一个；
 - 拒答 P/R：`refusal` 与 `undisclosed` 两类都算“应拒答”；
-- 路由准确率：实际路由与 gold 的 `route` 一致的比例；
+- 路由准确率：实际路由与 标准答案集的 `route` 一致的比例；
 - SQL 溯源：`sql` / `hybrid` 答案的 `sql` 字段用问答同一套只读执行器在数据库上重放。gold 带 `check_sql` 时两条查询都跑，按同名列逐行比对；没有同名列时，预测结果里直接给出标准数值、或它读到的每个数都是核对 SQL 读到的数，也算一致。没有 `check_sql` 时结果里须含标准数值（金额按各货币单位）或列表条目。执行失败、结果不符、答案没带查询分别记 `failed` / `mismatch` / `missing`；
 - 延迟均值与 P95、token 数，以及按价格表换算的成本。
 
@@ -209,7 +217,7 @@ uv run python run.py --input questions/sql_smoke.jsonl --output /tmp/sql_smoke.j
 
 ```bash
 make reproduce                  # 当前 profile、默认配置：回答全部 gold 题并评分
-make reproduce SUBSET=official  # 只跑 8 道自测题
+make reproduce SUBSET=official  # 只跑 8 道示例题
 make compare                    # 三个变体依次跑一遍，并排输出
 ```
 
@@ -218,7 +226,7 @@ make compare                    # 三个变体依次跑一遍，并排输出
 | 文件 | 内容 |
 |---|---|
 | `questions.jsonl` | 本次回答的题面 |
-| `answers.jsonl` | 答案，作业要求的 schema |
+| `answers.jsonl` | 答案，符合输出 schema |
 | `answers.run.json` | 运行元信息，`run.py` 每次作答后写在答案旁边 |
 | `report.json` | 指标报告，附带运行元信息（`run` 块）与本次评估的记录（`evaluation` 块） |
 
@@ -249,13 +257,13 @@ uv run python -m prospectus_qa compare \
   --variant no_verifier=results/dashscope/no_verifier/answers.jsonl \
   -o results/dashscope/compare.json
 
-# 导出 gold 题面（即 run.py 的输入格式），--ids 可只导指定题做定向冒烟
+# 导出 标准答案集题面（即 run.py 的输入格式），--ids 可只导指定题做定向冒烟
 uv run python -m prospectus_qa questions --subset official
 uv run python -m prospectus_qa questions --subset supplementary --ids s31,s33,s37 -o /tmp/smoke.jsonl
 uv run python -m prospectus_qa profile
 ```
 
-评分命令的公共参数：`--gold-dir`（默认 `questions/gold`）、`--subset`（默认目录下全部 `*.jsonl`）、`--kb`（默认 `ingest.kb_path`；没有知识库时跳过引用检查并提示）、`--dataset-db`（默认 `dataset.dir` 下的数据库；只读，用于 SQL 溯源重放）、`--prices` 与 `--model`。
+评分命令的公共参数：`--标准答案集目录`（默认 `questions/gold`）、`--subset`（默认目录下全部 `*.jsonl`）、`--kb`（默认 `ingest.kb_path`；没有知识库时跳过引用检查并提示）、`--dataset-db`（默认 `dataset.dir` 下的数据库；只读，用于 SQL 溯源重放）、`--prices` 与 `--model`。
 
 ### 路由消融
 
@@ -269,7 +277,7 @@ uv run python -m prospectus_qa compare \
   -o results/dashscope/compare_routing.json
 ```
 
-并排表多出两列：路由准确率与 SQL 溯源。`doc_only` 下数据库题（gold 的 `route` 为 `sql` / `hybrid`）路由必然不符，差值就是路由带来的增益。
+并排表多出两列：路由准确率与 SQL 溯源。`doc_only` 下数据库题（标准答案集的 `route` 为 `sql` / `hybrid`）路由必然不符，差值就是路由带来的增益。
 
 ### 运行元信息
 
@@ -282,7 +290,7 @@ uv run python -m prospectus_qa compare \
 
 密钥不会进入记录：端点只写密钥所在环境变量的名字；`extra_body` 不重复记录，`models.yaml` 的摘要已经把它钉住。
 
-`report.json` 的 `evaluation` 块记录这次评分本身：评估时间、评估代码版本、每个 gold 文件的 sha256 与已核对题数、知识库规模、价格表。答案旁边没有 `answers.run.json` 时照常打分，但 `run` 为 `null`，并提示报告无法说明这些答案是哪个 profile、模型与代码产出的。
+`report.json` 的 `evaluation` 块记录这次评分本身：评估时间、评估代码版本、每个 标准答案集文件的 sha256 与已核对题数、知识库规模、价格表。答案旁边没有 `answers.run.json` 时照常打分，但 `run` 为 `null`，并提示报告无法说明这些答案是哪个 profile、模型与代码产出的。
 
 ### 成本
 

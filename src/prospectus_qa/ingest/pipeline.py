@@ -40,7 +40,47 @@ class DocumentResult:
     fidelity_rate: float | None = None
     blocks_without_characters: int | None = None
     unclaimed_chars: int | None = None
+    unmapped_glyphs: int | None = None
+    """Text-layer glyphs the extractor leaves out of its text, so they hold no citation."""
+
+    off_page_boxes: int = 0
+    """Blocks whose characters are drawn beyond the page, so their box was clamped to it."""
+
+    dropped_blocks: int = 0
+    """Layout blocks the contract could not hold; their text stayed on the page as unclaimed blocks."""
+
+    dropped_block_pages: list[int] = field(default_factory=list)
+    degraded_pages: list[int] = field(default_factory=list)
+    """Pages kept without the layout's claims because aligning them failed."""
+
+    parse_source: str = "full"
+    """``full`` when MinerU parsed the document in one run, ``chunks`` when ranges were stitched."""
+
+    parse_chunks: int = 1
+    parse_note: str = ""
+    """Why the document was not parsed whole, when it was not."""
+
     error: str = ""
+
+    @property
+    def parse_origin(self) -> dict[str, object]:
+        """How the parse behind this document was obtained."""
+        origin: dict[str, object] = {"source": self.parse_source, "chunks": self.parse_chunks}
+        if self.parse_note:
+            origin["note"] = self.parse_note
+        return origin
+
+    @property
+    def degradation(self) -> dict[str, object]:
+        """What this document lost to contract violations; empty when it lost nothing."""
+        if not (self.dropped_blocks or self.degraded_pages or self.off_page_boxes):
+            return {}
+        return {
+            "dropped_blocks": self.dropped_blocks,
+            "dropped_block_pages": self.dropped_block_pages,
+            "degraded_pages": self.degraded_pages,
+            "off_page_boxes": self.off_page_boxes,
+        }
 
 
 @dataclass
@@ -84,6 +124,9 @@ class AuditReport:
                             "fidelity_rate": r.fidelity_rate,
                             "blocks_without_characters": r.blocks_without_characters,
                             "unclaimed_chars": r.unclaimed_chars,
+                            "unmapped_glyphs": r.unmapped_glyphs,
+                            "parse": r.parse_origin,
+                            **({"degradation": r.degradation} if r.degradation else {}),
                         }
                         if r.status == "ok"
                         else {}
@@ -104,8 +147,34 @@ class AuditReport:
             for r in self.documents
             if r.status != "ok"
         ]
+        lines += [
+            f"DEGRADED: {r.doc_id} ({r.source_file}) — {describe_degradation(r)}"
+            for r in self.documents
+            if r.status == "ok" and r.degradation
+        ]
         lines.append(f"total {len(self.documents)}: {self.ok} ingested, {self.skipped} skipped, {self.failed} failed")
         return lines
+
+
+PAGE_SAMPLE = 5
+"""How many page numbers one summary line names before it says how many more there are."""
+
+
+def describe_degradation(result: DocumentResult) -> str:
+    """One line on what a document lost to contract violations, and where."""
+    parts = []
+    if result.dropped_blocks:
+        parts.append(f"{result.dropped_blocks} blocks dropped on pages {_pages(result.dropped_block_pages)}")
+    if result.degraded_pages:
+        parts.append(f"pages {_pages(result.degraded_pages)} kept without layout claims")
+    if result.off_page_boxes:
+        parts.append(f"{result.off_page_boxes} boxes clamped to the page")
+    return ", ".join(parts)
+
+
+def _pages(numbers: list[int]) -> str:
+    shown = ", ".join(str(number) for number in numbers[:PAGE_SAMPLE])
+    return f"{shown} (+{len(numbers) - PAGE_SAMPLE} more)" if len(numbers) > PAGE_SAMPLE else shown
 
 
 def plan_documents(pdf_dir: Path, doc_ids: list[str] | None = None) -> list[Path]:
@@ -157,9 +226,10 @@ def _ingest_one(
 ) -> DocumentResult:
     zip_path = parser.output_zip(pdf, work_dir)
     if zip_path.is_file():
-        parsed = parser.from_zip(zip_path, doc_id=doc_id, source_file=pdf.name)
+        result = parser.from_zip(zip_path, doc_id=doc_id, source_file=pdf.name)
     else:
-        parsed = parser.parse(pdf, work_dir=work_dir)
+        result = parser.parse(pdf, work_dir=work_dir)
+    parsed = result.document
     canonical = canonical_document(pdf, parsed)
     labels = label_pages(parsed, canonical)
     tables = merge_tables(parsed)
@@ -175,6 +245,14 @@ def _ingest_one(
         fidelity_rate=fidelity.rate,
         blocks_without_characters=fidelity.without_characters,
         unclaimed_chars=fidelity.unclaimed_chars,
+        unmapped_glyphs=fidelity.unmapped_glyphs,
+        off_page_boxes=fidelity.off_page_boxes,
+        dropped_blocks=len(result.dropped),
+        dropped_block_pages=sorted({drop.page_no for drop in result.dropped}),
+        degraded_pages=[page.page_no for page in canonical.pages if page.degraded],
+        parse_source=result.source,
+        parse_chunks=result.chunks,
+        parse_note=result.note,
     )
 
 
@@ -188,11 +266,15 @@ def run_ingestion(
     work_dir: Path | None = None,
     report_path: Path | None = None,
     force: bool = False,
+    chunk_pages: int | None = None,
+    timeout: float | None = None,
 ) -> AuditReport:
     """One ingestion run, wired from settings: the command-line entry point.
 
     The caller is responsible for making the dataset present (the CLI runs
-    ``ensure`` first). ``force`` rebuilds the knowledge base from scratch.
+    ``ensure`` first). ``force`` rebuilds the knowledge base from scratch. Giving
+    ``chunk_pages`` parses every document in page ranges from the start instead of
+    only after a whole-document run times out.
     """
     ingest = settings.ingest
     kb_file = Path(kb_path or ingest.kb_path)
@@ -201,7 +283,13 @@ def run_ingestion(
     pdfs = plan_documents(Path(dataset_dir or settings.dataset.dir) / "pdf", doc_ids)
     if force:
         kb_file.unlink(missing_ok=True)
-    parser = MineruParser(ingest.mineru_kit)
+    parser = MineruParser(
+        ingest.mineru_kit,
+        timeout=timeout or ingest.mineru_timeout_s,
+        chunk_pages=chunk_pages or ingest.chunk_pages,
+        chunk_first=chunk_pages is not None,
+        chunk_on_timeout=ingest.chunk_on_timeout,
+    )
     registry = Registry([])
     if (config_dir / "registry.yaml").exists():
         registry = load_registry(config_dir / "registry.yaml")

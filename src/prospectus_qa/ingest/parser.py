@@ -14,10 +14,12 @@ import os
 import shutil
 import subprocess
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
+import pypdfium2 as pdfium
 from pydantic import ValidationError
 
 from .contract import (
@@ -33,6 +35,11 @@ from .tables import parse_table
 STRUCTURED_CONTENT = "structured_content.json"
 PRODUCER = "mineru"
 ERROR_TAIL_LINES = 15
+DEFAULT_CHUNK_PAGES = 120
+"""Pages per MinerU run when a document is parsed in chunks.
+
+Large enough that the per-run model start-up is amortized, small enough that a
+200-page document fits in two runs and a stuck run only costs that many pages."""
 
 # Every block type MinerU 4.3 puts on a page (`PAGE_BLOCK_TYPES`), and the
 # contract kind each maps onto. Code and equations do not occur in a prospectus
@@ -75,12 +82,52 @@ class ParseError(Exception):
     """A document could not be parsed into the contract."""
 
 
+@dataclass(frozen=True)
+class DroppedBlock:
+    """One layout block the parser reported that the contract cannot hold."""
+
+    page_no: int
+    source_type: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class ParseResult:
+    """A parsed document and the blocks the parse left out to reach a valid contract.
+
+    Dropping a block does not lose its text: the characters it sat on stay in the
+    page's canonical text and surface as blocks of their own, citable and
+    searchable, only without the parser's claim about what they are.
+    """
+
+    document: ParsedDocument
+    dropped: tuple[DroppedBlock, ...] = ()
+    source: str = "full"
+    """How the parse was obtained: ``full``, or ``chunks`` when page ranges were stitched."""
+
+    chunks: int = 1
+    """How many page ranges were parsed to produce this document."""
+
+    note: str = ""
+    """Why a document was not parsed whole, for the audit report."""
+
+
+class ParseTimeout(ParseError):
+    """MinerU ran out of time on one document."""
+
+
 class Parser(Protocol):
     """Turns one PDF into the unified contract."""
 
     name: str
 
-    def parse(self, pdf: Path, *, work_dir: Path) -> ParsedDocument: ...
+    def parse(self, pdf: Path, *, work_dir: Path) -> ParseResult:
+        """Parse ``pdf``, reusing whatever ``work_dir`` already holds."""
+        ...
+
+    def from_zip(self, zip_path: Path, *, doc_id: str, source_file: str) -> ParseResult:
+        """Rebuild the contract from a finished parse, so it is never repeated."""
+        ...
 
 
 def _section(raw: Any, *keys: str) -> dict[str, Any]:
@@ -88,6 +135,30 @@ def _section(raw: Any, *keys: str) -> dict[str, Any]:
     for key in keys:
         node = node.get(key, {}) if isinstance(node, dict) else {}
     return node if isinstance(node, dict) else {}
+
+
+def _tail(output: str | None) -> str:
+    """The last lines of the child's output, which is all a timeout leaves to diagnose by."""
+    return "\n".join((output or "").strip().splitlines()[-ERROR_TAIL_LINES:])
+
+
+def page_ranges(page_count: int, chunk_pages: int) -> list[tuple[int, int]]:
+    """The 1-based inclusive page ranges that cover a document in chunks."""
+    if chunk_pages < 1:
+        raise ValueError(f"a chunk needs at least one page, got {chunk_pages}")
+    return [(start, min(start + chunk_pages - 1, page_count)) for start in range(1, page_count + 1, chunk_pages)]
+
+
+def pdf_page_count(pdf: Path) -> int:
+    """How many pages the PDF itself has, which is what the chunks must add up to."""
+    try:
+        document = pdfium.PdfDocument(str(pdf))
+    except (pdfium.PdfiumError, OSError) as exc:
+        raise ParseError(f"cannot open {Path(pdf).name}: {exc}") from exc
+    try:
+        return len(document)
+    finally:
+        document.close()
 
 
 class MineruParser:
@@ -110,19 +181,44 @@ class MineruParser:
         ocr_mode: str = "txt",
         model_source: str = "modelscope",
         timeout: float = 3600.0,
+        chunk_pages: int = DEFAULT_CHUNK_PAGES,
+        chunk_first: bool = False,
+        chunk_on_timeout: bool = True,
     ) -> None:
         self.executable = str(executable)
         self.tier = tier
         self.ocr_mode = ocr_mode
         self.model_source = model_source
         self.timeout = timeout
+        self.chunk_pages = chunk_pages
+        """Pages per MinerU run when a document is parsed in chunks."""
+
+        self.chunk_first = chunk_first
+        """Parse in chunks right away, instead of only after a whole-document parse times out."""
+
+        self.chunk_on_timeout = chunk_on_timeout
+        """Fall back to chunks when a whole-document parse runs out of time."""
 
     def output_zip(self, pdf: Path, work_dir: Path) -> Path:
         """Where ``parse`` writes MinerU's zip for ``pdf`` under ``work_dir``."""
         pdf = Path(pdf)
         return Path(work_dir) / pdf.stem / f"{pdf.stem}.zip"
 
-    def command(self, executable: str, pdf: Path, out_dir: Path) -> list[str]:
+    def chunk_output_zip(self, pdf: Path, work_dir: Path, start: int, end: int) -> Path:
+        """Where a chunked parse's zip for pages ``start`` to ``end`` lands.
+
+        MinerU names its output after the PDF regardless of the page range, so each
+        range needs a directory of its own or the chunks would overwrite one another.
+        """
+        pdf = Path(pdf)
+        return Path(work_dir) / pdf.stem / "chunks" / f"{start}-{end}" / f"{pdf.stem}.zip"
+
+    def rerun_command(self, pdf: Path, chunk_pages: int | None = None) -> str:
+        """The ingestion command that retries ``pdf`` in page chunks."""
+        size = chunk_pages or self.chunk_pages
+        return f"uv run python -m prospectus_qa ingest run --docs {Path(pdf).stem} --chunk-pages {size}"
+
+    def command(self, executable: str, pdf: Path, out_dir: Path, pages: str = "all") -> list[str]:
         return [
             executable,
             "parse",
@@ -130,7 +226,7 @@ class MineruParser:
             "--output",
             str(out_dir),
             "--pages",
-            "all",
+            pages,
             "--format",
             "zip",
             "--tier",
@@ -145,21 +241,23 @@ class MineruParser:
         env["MINERU_MODEL_SOURCE"] = self.model_source
         return env
 
-    def parse(self, pdf: Path, *, work_dir: Path) -> ParsedDocument:
-        pdf = Path(pdf)
+    def _executable(self) -> str:
         executable = shutil.which(self.executable)
         if executable is None:
             raise ParseError(
                 f"MinerU executable not found: {self.executable!r}. "
                 "Run `make mineru`, or point PROSPECTUS_QA_INGEST__MINERU_KIT at mineru-kit."
             )
-        zip_path = self.output_zip(pdf, work_dir)
-        out_dir = zip_path.parent
+        return executable
+
+    def _run_to_zip(self, pdf: Path, out_dir: Path, executable: str, pages: str) -> Path:
+        """Run ``mineru-kit parse`` for ``pages`` of ``pdf`` into ``out_dir`` and return its zip."""
+        zip_path = out_dir / f"{pdf.stem}.zip"
         out_dir.mkdir(parents=True, exist_ok=True)
         zip_path.unlink(missing_ok=True)
         try:
             run = subprocess.run(  # argv is built here, not from user input
-                self.command(executable, pdf, out_dir),
+                self.command(executable, pdf, out_dir, pages=pages),
                 env=self.environment(),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -168,30 +266,134 @@ class MineruParser:
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            raise ParseError(f"MinerU timed out after {self.timeout:g}s on {pdf.name}") from exc
+            raise ParseTimeout(
+                f"MinerU timed out after {self.timeout:g}s on {pdf.name} parsing pages {pages}.\n{_tail(exc.output)}"
+            ) from exc
         if run.returncode != 0:
-            tail = "\n".join(run.stdout.strip().splitlines()[-ERROR_TAIL_LINES:])
-            raise ParseError(f"MinerU exited with status {run.returncode} on {pdf.name}:\n{tail}")
+            raise ParseError(f"MinerU exited with status {run.returncode} on {pdf.name}:\n{_tail(run.stdout)}")
         if not zip_path.is_file():
             raise ParseError(f"MinerU wrote no zip for {pdf.name} at {zip_path}")
+        return zip_path
+
+    def parse(self, pdf: Path, *, work_dir: Path) -> ParseResult:
+        """Parse one PDF, reusing whatever the work directory already holds."""
+        pdf = Path(pdf)
+        executable = self._executable()  # a missing MinerU is a configuration error, said first
+        if self.chunk_first:
+            return self.parse_chunks(pdf, work_dir=work_dir)
+        cached = self.cached_chunk_zips(pdf, work_dir)
+        if cached is not None:
+            result = self.assemble_chunks(
+                cached, doc_id=pdf.stem, source_file=pdf.name, page_count=pdf_page_count(pdf)
+            )
+            return replace(result, note="assembled from cached page chunks")
+        try:
+            out_dir = self.output_zip(pdf, work_dir).parent
+            zip_path = self._run_to_zip(pdf, out_dir, executable, "all")
+        except ParseTimeout as exc:
+            if not self.chunk_on_timeout:
+                raise ParseError(f"{exc}\nretry in chunks: {self.rerun_command(pdf)}") from exc
+            return self.parse_chunks(pdf, work_dir=work_dir, note=str(exc))
         return self.from_zip(zip_path, doc_id=pdf.stem, source_file=pdf.name)
 
-    def from_zip(self, zip_path: Path, *, doc_id: str, source_file: str) -> ParsedDocument:
+    def parse_chunks(
+        self, pdf: Path, *, work_dir: Path, chunk_pages: int | None = None, note: str = ""
+    ) -> ParseResult:
+        """Parse in page ranges, so a slow document makes progress that a rerun keeps."""
+        pdf = Path(pdf)
+        size = chunk_pages or self.chunk_pages
+        total = pdf_page_count(pdf)
+        executable = self._executable()
+        zips = []
+        for start, end in page_ranges(total, size):
+            zip_path = self.chunk_output_zip(pdf, work_dir, start, end)
+            if not zip_path.is_file():
+                self._run_to_zip(pdf, zip_path.parent, executable, pages=f"{start}-{end}")
+            zips.append(zip_path)
+        result = self.assemble_chunks(zips, doc_id=pdf.stem, source_file=pdf.name, page_count=total)
+        return replace(result, note=note or result.note)
+
+    def cached_chunk_zips(self, pdf: Path, work_dir: Path) -> list[Path] | None:
+        """Every chunk zip of ``pdf``, but only when a previous run finished them all."""
+        total = pdf_page_count(pdf)
+        zips = [
+            self.chunk_output_zip(pdf, work_dir, start, end)
+            for start, end in page_ranges(total, self.chunk_pages)
+        ]
+        return zips if zips and all(zip_path.is_file() for zip_path in zips) else None
+
+    def assemble_chunks(
+        self, zips: Sequence[Path], *, doc_id: str, source_file: str, page_count: int
+    ) -> ParseResult:
+        """One contract out of several partial parses of the same PDF.
+
+        MinerU numbers pages absolutely even when it is shown a range, so this is a
+        union: the ranges may not overlap and each must report the same page count
+        as the PDF. A chunk that is not MinerU output, or was parsed with another
+        tier, is refused rather than quietly mixed in.
+        """
+        if not zips:
+            raise ParseError(f"{source_file}: no page chunks to assemble")
+        pages: list[Any] = []
+        sizes: list[Any] = []
+        seen: set[int] = set()
+        producer: dict[str, Any] = {}
+        reported: dict[str, Any] = {}
+        for zip_path in zips:
+            raw = self._read_zip(zip_path, source_file)
+            producer = _section(raw, "metadata", "producer")
+            if producer.get("name") != PRODUCER:
+                raise ParseError(f"{zip_path}: not MinerU output (producer {producer!r})")
+            reported = _section(raw, "extensions", "mineru")
+            for key, requested in (("tier", self.tier), ("parse_mode", self.ocr_mode)):
+                if key in reported and reported[key] != requested:
+                    raise ParseError(
+                        f"{zip_path}: parsed with {key}={reported[key]!r}, asked for {requested!r}"
+                    )
+            chunk_total = _section(raw, "metadata", "document").get("page_count")
+            if chunk_total != page_count:
+                raise ParseError(f"{zip_path}: reports {chunk_total} pages, the PDF has {page_count}")
+            for page in raw.get("pages", []):
+                index = page.get("page_idx") if isinstance(page, dict) else None
+                if index in seen:
+                    raise ParseError(f"{zip_path}: page {index!r} was parsed by more than one chunk")
+                seen.add(index)
+                pages.append(page)
+            sizes.extend(_section(raw, "extensions", "docvortex_layout").get("pages", []))
+        merged: dict[str, Any] = {
+            "pages": pages,
+            "metadata": {"producer": producer, "document": {"page_count": page_count}},
+            "extensions": {"mineru": reported, "docvortex_layout": {"pages": sizes}},
+            "is_full_document": False,
+        }
+        result = self.from_structured_content(
+            merged, doc_id=doc_id, source_file=source_file, require_full=False
+        )
+        return replace(result, source="chunks", chunks=len(zips))
+
+    def from_zip(self, zip_path: Path, *, doc_id: str, source_file: str) -> ParseResult:
         """Convert a zip MinerU already wrote, so a finished parse is never repeated."""
+        return self.from_structured_content(
+            self._read_zip(zip_path, source_file), doc_id=doc_id, source_file=source_file
+        )
+
+    def _read_zip(self, zip_path: Path, source_file: str) -> dict[str, Any]:
         try:
             with zipfile.ZipFile(zip_path) as archive:
                 raw = json.loads(archive.read(STRUCTURED_CONTENT))
         except (OSError, KeyError, ValueError, zipfile.BadZipFile) as exc:
             raise ParseError(f"cannot read MinerU output {zip_path}: {exc}") from exc
-        return self.from_structured_content(raw, doc_id=doc_id, source_file=source_file)
+        if not isinstance(raw, dict):
+            raise ParseError(f"{source_file}: MinerU output is not an object")
+        return raw
 
     def from_structured_content(
-        self, raw: Mapping[str, Any], *, doc_id: str, source_file: str
-    ) -> ParsedDocument:
+        self, raw: Mapping[str, Any], *, doc_id: str, source_file: str, require_full: bool = True
+    ) -> ParseResult:
         producer = _section(raw, "metadata", "producer")
         if producer.get("name") != PRODUCER:
             raise ParseError(f"{source_file}: not MinerU output (producer {producer!r})")
-        if raw.get("is_full_document") is not True:
+        if require_full and raw.get("is_full_document") is not True:
             raise ParseError(f"{source_file}: MinerU returned part of the document, not all of it")
 
         reported = _section(raw, "extensions", "mineru")
@@ -217,21 +419,35 @@ class MineruParser:
                 raise ParseError(f"{source_file}: bad or repeated page_idx {index!r}")
             by_index[index] = raw_page
 
+        dropped: list[DroppedBlock] = []
         try:
             pages = []
             for index in range(page_count):
                 size = sizes.get(index, {})
+                blocks = []
+                for raw_block in by_index.get(index, {}).get("blocks", []):
+                    try:
+                        blocks.append(_block(raw_block))
+                    except ValueError as exc:
+                        # One block the contract cannot hold costs the document its
+                        # structure there, not the document: its text stays on the
+                        # page and is citable as an unclaimed block.
+                        dropped.append(
+                            DroppedBlock(
+                                page_no=index + 1,
+                                source_type=str(raw_block.get("type", "")),
+                                reason=_reason(exc),
+                            )
+                        )
                 pages.append(
                     ParsedPage(
                         page_no=index + 1,
                         width_pt=size.get("width_pt"),
                         height_pt=size.get("height_pt"),
-                        blocks=[
-                            _block(block) for block in by_index.get(index, {}).get("blocks", [])
-                        ],
+                        blocks=blocks,
                     )
                 )
-            return ParsedDocument(
+            document = ParsedDocument(
                 doc_id=doc_id,
                 source_file=source_file,
                 parser=ParserInfo(
@@ -244,18 +460,50 @@ class MineruParser:
             )
         except ValidationError as exc:
             raise ParseError(f"{source_file}: MinerU output breaks the contract: {exc}") from exc
+        return ParseResult(document, tuple(dropped))
+
+
+def _reason(exc: ValueError) -> str:
+    """Why the contract rejected something, named by field where pydantic says so."""
+    if isinstance(exc, ValidationError):
+        parts = [".".join(str(part) for part in error["loc"]) for error in exc.errors()]
+        return "; ".join(f"{name}: {error['msg']}" for name, error in zip(parts, exc.errors(), strict=True))
+    return str(exc).splitlines()[0]
+
+
+def _block_bbox(sides: Any) -> BBox | None:
+    """MinerU's box for a block, projected onto the page.
+
+    The box arrives normalized to the page but not always inside it: a block can
+    run past an edge, and one came back with its corners the wrong way round. That
+    says nothing about the block's text, so the sides are ordered and clamped
+    rather than the block rejected; a block lying wholly off the page gets no box.
+    """
+    if not isinstance(sides, (list, tuple)) or len(sides) != 4:
+        return None
+    try:
+        values = [float(side) for side in sides]
+    except (TypeError, ValueError):
+        return None
+
+    def span(first: float, second: float) -> tuple[float, float]:
+        low, high = sorted((first, second))
+        return min(1.0, max(0.0, low)), min(1.0, max(0.0, high))
+
+    x0, x1 = span(values[0], values[2])
+    top, bottom = span(values[1], values[3])
+    return BBox(x0=x0, top=top, x1=x1, bottom=bottom) if x1 > x0 and bottom > top else None
 
 
 def _block(raw: Mapping[str, Any]) -> ParsedBlock:
     source_type = str(raw.get("type", ""))
     kind = BLOCK_KINDS.get(source_type, BlockKind.OTHER)
     text = str(raw.get("content", ""))
-    bbox = raw.get("bbox")
     return ParsedBlock(
         kind=kind,
         source_type=source_type,
         text=text,
-        bbox=BBox.from_list([float(side) for side in bbox]) if bbox else None,
+        bbox=_block_bbox(raw.get("bbox")),
         level=raw.get("level"),
         continues_prev=bool(raw.get("continues_prev", False)),
         captions=[str(caption) for caption in raw.get("captions", [])],

@@ -38,11 +38,20 @@ from .page_text import (
     VerbatimCount,
     align_page,
     canonical_document,
+    degraded_page,
     extract_pages,
     fidelity_stats,
     read_page,
 )
-from .parser import BLOCK_KINDS, PINNED_ENV, MineruParser, ParseError, Parser
+from .parser import (
+    BLOCK_KINDS,
+    PINNED_ENV,
+    DroppedBlock,
+    MineruParser,
+    ParseError,
+    Parser,
+    ParseResult,
+)
 from .registry import Registry, RegistryEntry
 from .sections import Section, SectionTree, build_sections, level_of
 from .tables import cells_from_html, cells_from_markdown, parse_table
@@ -57,6 +66,7 @@ __all__ = [
     "CanonicalDocument",
     "CanonicalPage",
     "DocumentStats",
+    "DroppedBlock",
     "FidelityStats",
     "KnowledgeBase",
     "LabelCandidate",
@@ -66,6 +76,7 @@ __all__ = [
     "PageLabel",
     "PageTextError",
     "ParseError",
+    "ParseResult",
     "ParsedBlock",
     "ParsedDocument",
     "ParsedLabel",
@@ -88,6 +99,7 @@ __all__ = [
     "canonical_document",
     "cells_from_html",
     "cells_from_markdown",
+    "degraded_page",
     "extract_pages",
     "fidelity_stats",
     "label_pages",

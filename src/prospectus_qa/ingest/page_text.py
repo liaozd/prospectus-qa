@@ -18,10 +18,15 @@ Coordinates: pypdfium2 reports character boxes in the unrotated page with the
 origin at the bottom-left, while the page size and MinerU's boxes describe the
 displayed page. On a page rotated by 90° a character at ``x, y`` therefore sits
 at ``x' = y, y' = W - x`` on the displayed page, with ``W`` the unrotated width.
+
+The page's glyph list and its text are two index spaces, not one: pdfium counts a
+glyph it cannot map while leaving it out of the extracted text. Boxes are found
+per position of the text, which is what a citation is cut from.
 """
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections import Counter
 from collections.abc import Iterable, Iterator
@@ -29,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 from pydantic import BaseModel, Field, model_validator
 
 from ..text import normalize_for_match
@@ -42,6 +48,8 @@ SCANNED_PAGE_RATIO = 2.0
 """A page whose parsed text exceeds its text layer by this factor was read by OCR, not from the text layer."""
 ORPHAN_GAP_LINES = 3.0
 """Unclaimed characters further apart than this many line heights belong to different blocks."""
+NO_BOX: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+"""The box of a text position with no glyph behind it: no area, so nothing claims it."""
 _RUN = re.compile(r"(.)\1+")
 
 
@@ -61,7 +69,10 @@ class RawPage:
     rotation: int
     text: str
     boxes: tuple[tuple[float, float, float, float], ...]
-    """One ``(left, bottom, right, top)`` box per character, displayed-page coordinates."""
+    """One ``(left, bottom, right, top)`` box per character of ``text``, displayed-page coordinates."""
+
+    unmapped_glyphs: int = 0
+    """Glyphs the page counts that its text leaves out, so they have no box and no character."""
 
 
 class TextRange(BaseModel):
@@ -103,6 +114,15 @@ class CanonicalPage(BaseModel):
 
     scanned: bool = False
     """More parsed text than the text layer holds, so the parser read most of the page by OCR."""
+
+    unmapped_glyphs: int = 0
+    """Glyphs the text layer counts but its text leaves out, so nothing cites from them."""
+
+    off_page_boxes: int = 0
+    """Blocks whose characters are drawn partly outside the page, so their box was clamped."""
+
+    degraded: bool = False
+    """The layout could not be made to explain this page, so no block carries the parser's claim."""
 
     blocks: list[CanonicalBlock]
 
@@ -159,6 +179,15 @@ class FidelityStats(BaseModel):
     unclaimed_blocks: int = 0
     """Canonical blocks no layout block claimed; their text would otherwise be lost."""
 
+    unmapped_glyphs: int = 0
+    """Text-layer glyphs the extractor leaves out of its text; they have no position."""
+
+    off_page_boxes: int = 0
+    """Blocks whose characters are drawn beyond the page, so their box was clamped to it."""
+
+    degraded_pages: int = 0
+    """Pages kept without the layout's claims, because alignment failed on them."""
+
     unclaimed_chars: int = 0
     page_chars: int = 0
     """Non-whitespace characters in the text layers of all pages."""
@@ -186,7 +215,7 @@ def extractor_id() -> str:
 
 
 def read_page(page: pdfium.PdfPage, page_no: int) -> RawPage:
-    """Read the text layer of one open page."""
+    """Read the text layer of one open page, with one box per character of its text."""
     rotation = page.get_rotation()
     if rotation not in SUPPORTED_ROTATIONS:
         raise PageTextError(f"page {page_no} is rotated by {rotation}°, which is not supported")
@@ -194,13 +223,22 @@ def read_page(page: pdfium.PdfPage, page_no: int) -> RawPage:
     left, _, right, _ = page.get_mediabox()
     textpage = page.get_textpage()
     text = textpage.get_text_range()
-    count = textpage.count_chars()
-    if count != len(text):
-        raise PageTextError(f"page {page_no}: {count} characters but a text of length {len(text)}")
+    # A glyph pdfium cannot map is counted but left out of the text, so the glyph
+    # list and the text are two index spaces that drift apart. The text is the
+    # reference a citation is cut from, so boxes follow it position by position
+    # rather than assuming the two lists agree.
+    glyphs = [
+        pdfium_c.FPDFText_GetCharIndexFromTextIndex(textpage.raw, position) for position in range(len(text))
+    ]
+    mapped = [glyph for glyph in glyphs if glyph >= 0]
+    if any(before >= after for before, after in itertools.pairwise(mapped)):
+        raise PageTextError(f"page {page_no}: its text positions do not map onto its glyphs in order")
+    unrotated_width = float(right - left)
     boxes = tuple(
-        _display_box(textpage.get_charbox(index), rotation, float(right - left)) for index in range(count)
+        NO_BOX if glyph < 0 else _display_box(textpage.get_charbox(glyph), rotation, unrotated_width)
+        for glyph in glyphs
     )
-    return RawPage(page_no, width, height, rotation, text, boxes)
+    return RawPage(page_no, width, height, rotation, text, boxes, textpage.count_chars() - len(mapped))
 
 
 def extract_pages(pdf_path: Path, page_numbers: Iterable[int] | None = None) -> Iterator[RawPage]:
@@ -233,8 +271,45 @@ def canonical_document(pdf_path: Path, parsed: ParsedDocument) -> CanonicalDocum
         extractor=extractor_id(),
         page_count=parsed.page_count,
         pages=[
-            align_page(raw, layout) for raw, layout in zip(raw_pages, parsed.pages, strict=True)
+            _align_or_degrade(raw, layout) for raw, layout in zip(raw_pages, parsed.pages, strict=True)
         ],
+    )
+
+
+def _align_or_degrade(raw: RawPage, layout: ParsedPage) -> CanonicalPage:
+    """Align one page, or keep its text alone when the layout cannot be made to explain it.
+
+    One page's bad geometry costs that page the layout's claims, never the
+    document: the text stays, cut into blocks of its own, so it remains
+    searchable and citable.
+    """
+    try:
+        return align_page(raw, layout)
+    except ValueError:
+        return degraded_page(raw, layout)
+
+
+def degraded_page(raw: RawPage, layout: ParsedPage) -> CanonicalPage:
+    """A page whose layout is not trusted: every character is unclaimed, so groups become blocks."""
+    page_norm = normalize_for_match(raw.text)
+    indices = [char for char in range(len(raw.text)) if not raw.text[char].isspace()]
+    blocks = []
+    for group in _orphan_groups(indices, raw.text, raw.boxes):
+        ranges = _ranges(group, raw.text)
+        if ranges:
+            block, _clamped = _canonical_block(
+                ranges, raw, kind=BlockKind.TEXT, source=None, parser=None, page_norm=page_norm
+            )
+            blocks.append(block)
+    return CanonicalPage(
+        page_no=layout.page_no,
+        width_pt=raw.width_pt,
+        height_pt=raw.height_pt,
+        rotation=raw.rotation,
+        text=raw.text,
+        blocks=blocks,
+        unmapped_glyphs=raw.unmapped_glyphs,
+        degraded=True,
     )
 
 
@@ -288,18 +363,22 @@ def align_page(raw: RawPage, layout: ParsedPage) -> CanonicalPage:
                 owner[char] = -1
             claimed[index] = []
 
-    blocks = [
-        _canonical_block(
+    blocks: list[CanonicalBlock] = []
+    off_page = 0
+    for index, (block, indices) in enumerate(zip(layout.blocks, claimed, strict=True)):
+        canonical, clamped = _canonical_block(
             _ranges(indices, text), raw, kind=block.kind, source=index, parser=block, page_norm=page_norm
         )
-        for index, (block, indices) in enumerate(zip(layout.blocks, claimed, strict=True))
-    ]
+        blocks.append(canonical)
+        off_page += clamped
     unclaimed = [char for char, block in enumerate(owner) if block < 0 and not text[char].isspace()]
     for indices in _orphan_groups(unclaimed, text, raw.boxes):
         ranges = _ranges(indices, text)
-        blocks.append(
-            _canonical_block(ranges, raw, kind=BlockKind.TEXT, source=None, parser=None, page_norm=page_norm)
+        canonical, clamped = _canonical_block(
+            ranges, raw, kind=BlockKind.TEXT, source=None, parser=None, page_norm=page_norm
         )
+        blocks.append(canonical)
+        off_page += clamped
 
     return CanonicalPage(
         page_no=layout.page_no,
@@ -309,6 +388,8 @@ def align_page(raw: RawPage, layout: ParsedPage) -> CanonicalPage:
         text=text,
         blocks=blocks,
         scanned=scanned,
+        unmapped_glyphs=raw.unmapped_glyphs,
+        off_page_boxes=off_page,
     )
 
 
@@ -318,6 +399,9 @@ def fidelity_stats(canonical: CanonicalDocument, parsed: ParsedDocument) -> Fide
     for page, layout in zip(canonical.pages, parsed.pages, strict=True):
         stats.page_chars += sum(1 for char in page.text if not char.isspace())
         stats.scanned_pages += page.scanned
+        stats.unmapped_glyphs += page.unmapped_glyphs
+        stats.off_page_boxes += page.off_page_boxes
+        stats.degraded_pages += page.degraded
         for block in page.blocks:
             if block.source is None:
                 stats.unclaimed_blocks += 1
@@ -461,6 +545,31 @@ def _apart(
     return gap > ORPHAN_GAP_LINES * height
 
 
+def _project(
+    boxes: list[tuple[float, float, float, float]], raw: RawPage
+) -> tuple[BBox | None, bool]:
+    """The box the characters cover on the displayed page, and whether a side was clamped in.
+
+    A page can draw characters beyond its own rectangle. The box is then the
+    characters' projection onto the page, because a position outside it means
+    nothing to a reader; a block lying wholly outside has no box at all.
+    """
+    if not boxes:
+        return None, False
+    sides = (
+        min(box[0] for box in boxes) / raw.width_pt,
+        1 - max(box[3] for box in boxes) / raw.height_pt,
+        max(box[2] for box in boxes) / raw.width_pt,
+        1 - min(box[1] for box in boxes) / raw.height_pt,
+    )
+    clamped = tuple(min(1.0, max(0.0, side)) for side in sides)
+    x0, top, x1, bottom = clamped
+    return (
+        None if x1 <= x0 or bottom <= top else BBox(x0=x0, top=top, x1=x1, bottom=bottom),
+        clamped != sides,
+    )
+
+
 def _canonical_block(
     ranges: list[TextRange],
     raw: RawPage,
@@ -469,28 +578,25 @@ def _canonical_block(
     source: int | None,
     parser: ParsedBlock | None,
     page_norm: str,
-) -> CanonicalBlock:
+) -> tuple[CanonicalBlock, bool]:
+    """One canonical block and whether its characters sit partly off the page."""
     boxes = [
         raw.boxes[char]
         for text_range in ranges
         for char in range(text_range.start, text_range.end)
         if raw.boxes[char][2] > raw.boxes[char][0] and raw.boxes[char][3] > raw.boxes[char][1]
     ]
-    bbox = None
-    if boxes:
-        bbox = BBox(
-            x0=max(0.0, min(box[0] for box in boxes) / raw.width_pt),
-            top=max(0.0, 1 - max(box[3] for box in boxes) / raw.height_pt),
-            x1=min(1.0, max(box[2] for box in boxes) / raw.width_pt),
-            bottom=min(1.0, 1 - min(box[1] for box in boxes) / raw.height_pt),
-        )
-    return CanonicalBlock(
-        source=source,
-        kind=kind,
-        ranges=ranges,
-        text="".join(raw.text[text_range.start : text_range.end] for text_range in ranges),
-        bbox=bbox,
-        parser_verbatim=None if parser is None else _parser_verbatim(parser, page_norm),
+    bbox, clamped = _project(boxes, raw)
+    return (
+        CanonicalBlock(
+            source=source,
+            kind=kind,
+            ranges=ranges,
+            text="".join(raw.text[text_range.start : text_range.end] for text_range in ranges),
+            bbox=bbox,
+            parser_verbatim=None if parser is None else _parser_verbatim(parser, page_norm),
+        ),
+        clamped,
     )
 
 

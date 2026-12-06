@@ -126,7 +126,7 @@ uv run python -m prospectus_qa ingest run --force
 uv run python run.py --input questions.jsonl --output answers.jsonl
 ```
 
-运行结束后，答案旁边多一份运行元信息 `answers.run.json`（profile、模型、配置摘要、代码版本，见“评估与复现”），评估报告据此说明这些答案是哪次运行、用什么产出的。
+这是作业要求的交付命令，仓库根目录的 `questions.jsonl` 就是它的输入：45 道评估题（8 道自测 + 37 道补充）由 gold 集生成，可随时用 `uv run python -m prospectus_qa questions -o questions.jsonl` 再生。`answers.jsonl` 与它旁边的运行元信息 `answers.run.json` 是运行产物，已被忽略、不入库；元信息（profile、模型、配置摘要、代码版本，见“评估与复现”）让评估报告能说明这些答案是哪次运行、用什么产出的。
 
 运行前须已完成入库（否则命令会提示先跑 `ingest run`），并已在 `.env` 中配好当前 profile 所需的凭据。每题先经意图路由（P1）：确定性门先行——招股书与数据库都无记录的公司零调用拒答，裸股票代码与基金名直接走数据库查询，其余由一次路由模型调用裁决 doc/sql/hybrid；`--routing doc_only` 可关闭数据库路径，回到纯文档行为。路由依赖实体链接：`uv run python -m prospectus_qa linking build` 从数据库派生"名称↔代码"底表（`artifacts/links/`），并为 80 家发行人起草链接写入 `config/entity_links.yaml`，人工把确认无误的条目标 `reviewed: true` 后问答才采用（重跑生成不覆盖已审条目）。数据集数据库全程只读（`mode=ro` 加连接级授权回调，整轮运行后哈希不变的断言在测试里），SQL 专员产出的最终查询原文写入答案的 `sql` 字段作为溯源；空结果如实拒答并附上证明为空的查询。
 

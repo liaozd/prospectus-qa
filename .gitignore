@@ -22,3 +22,8 @@ build/
 /bs_challenge_financial_14b_dataset/
 /results/
 .zcode
+
+# The assignment entry point's output (and its run-metadata sidecar) are
+# products of a run, not sources: regenerate by answering questions.jsonl.
+/answers.jsonl
+/answers.run.json

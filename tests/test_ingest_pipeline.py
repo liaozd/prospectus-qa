@@ -188,6 +188,7 @@ def test_a_degraded_document_still_counts_as_ingested(tmp_path: Path) -> None:
                 dropped_block_pages=[3, 9],
                 degraded_pages=[5],
                 off_page_boxes=12,
+                boundary_table_candidates=2,
                 parse_source="chunks",
                 parse_chunks=3,
                 parse_note="MinerU timed out after 3600s on a.PDF",
@@ -205,6 +206,7 @@ def test_a_degraded_document_still_counts_as_ingested(tmp_path: Path) -> None:
         "dropped_block_pages": [3, 9],
         "degraded_pages": [5],
         "off_page_boxes": 12,
+        "boundary_table_candidates": 2,
     }
     assert "degradation" not in payload["documents"][1]
     assert payload["documents"][0]["parse"] == {
@@ -216,7 +218,9 @@ def test_a_degraded_document_still_counts_as_ingested(tmp_path: Path) -> None:
     assert "degradation" not in payload["documents"][2]
 
     summary = report.summary_lines()
-    assert any(line.startswith("DEGRADED: a") and "pages 3, 9" in line for line in summary)
+    degraded = next(line for line in summary if line.startswith("DEGRADED: a"))
+    assert "pages 3, 9" in degraded
+    assert "2 tables may be cut by a chunk boundary" in degraded
     assert any(line.startswith("FAILED: c") for line in summary)
     assert report.complete is False
 

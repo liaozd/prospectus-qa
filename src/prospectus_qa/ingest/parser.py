@@ -108,6 +108,9 @@ class ParseResult:
     chunks: int = 1
     """How many page ranges were parsed to produce this document."""
 
+    boundaries: tuple[int, ...] = ()
+    """1-based pages where a chunk started, after the first — what a whole parse could have merged across."""
+
     note: str = ""
     """Why a document was not parsed whole, for the audit report."""
 
@@ -147,6 +150,11 @@ def page_ranges(page_count: int, chunk_pages: int) -> list[tuple[int, int]]:
     if chunk_pages < 1:
         raise ValueError(f"a chunk needs at least one page, got {chunk_pages}")
     return [(start, min(start + chunk_pages - 1, page_count)) for start in range(1, page_count + 1, chunk_pages)]
+
+
+def _boundaries(ranges: Sequence[tuple[int, int]]) -> tuple[int, ...]:
+    """The 1-based pages where a range after the first starts."""
+    return tuple(start for start, _ in ranges[1:])
 
 
 def pdf_page_count(pdf: Path) -> int:
@@ -275,18 +283,26 @@ class MineruParser:
             raise ParseError(f"MinerU wrote no zip for {pdf.name} at {zip_path}")
         return zip_path
 
+    def chunk_plan(
+        self, pdf: Path, work_dir: Path, chunk_pages: int | None = None
+    ) -> tuple[list[tuple[int, int]], list[Path], int]:
+        """The page ranges to parse, the zip each one lands in, and the PDF's page count."""
+        total = pdf_page_count(pdf)
+        ranges = page_ranges(total, chunk_pages or self.chunk_pages)
+        return ranges, [self.chunk_output_zip(pdf, work_dir, start, end) for start, end in ranges], total
+
     def parse(self, pdf: Path, *, work_dir: Path) -> ParseResult:
         """Parse one PDF, reusing whatever the work directory already holds."""
         pdf = Path(pdf)
         executable = self._executable()  # a missing MinerU is a configuration error, said first
         if self.chunk_first:
             return self.parse_chunks(pdf, work_dir=work_dir)
-        cached = self.cached_chunk_zips(pdf, work_dir)
-        if cached is not None:
-            result = self.assemble_chunks(
-                cached, doc_id=pdf.stem, source_file=pdf.name, page_count=pdf_page_count(pdf)
+        ranges, zips, total = self.chunk_plan(pdf, work_dir)
+        if zips and all(zip_path.is_file() for zip_path in zips):
+            result = self.assemble_chunks(zips, doc_id=pdf.stem, source_file=pdf.name, page_count=total)
+            return replace(
+                result, note="assembled from cached page chunks", boundaries=_boundaries(ranges)
             )
-            return replace(result, note="assembled from cached page chunks")
         try:
             out_dir = self.output_zip(pdf, work_dir).parent
             zip_path = self._run_to_zip(pdf, out_dir, executable, "all")
@@ -301,26 +317,13 @@ class MineruParser:
     ) -> ParseResult:
         """Parse in page ranges, so a slow document makes progress that a rerun keeps."""
         pdf = Path(pdf)
-        size = chunk_pages or self.chunk_pages
-        total = pdf_page_count(pdf)
+        ranges, zips, total = self.chunk_plan(pdf, work_dir, chunk_pages)
         executable = self._executable()
-        zips = []
-        for start, end in page_ranges(total, size):
-            zip_path = self.chunk_output_zip(pdf, work_dir, start, end)
+        for (start, end), zip_path in zip(ranges, zips, strict=True):
             if not zip_path.is_file():
                 self._run_to_zip(pdf, zip_path.parent, executable, pages=f"{start}-{end}")
-            zips.append(zip_path)
         result = self.assemble_chunks(zips, doc_id=pdf.stem, source_file=pdf.name, page_count=total)
-        return replace(result, note=note or result.note)
-
-    def cached_chunk_zips(self, pdf: Path, work_dir: Path) -> list[Path] | None:
-        """Every chunk zip of ``pdf``, but only when a previous run finished them all."""
-        total = pdf_page_count(pdf)
-        zips = [
-            self.chunk_output_zip(pdf, work_dir, start, end)
-            for start, end in page_ranges(total, self.chunk_pages)
-        ]
-        return zips if zips and all(zip_path.is_file() for zip_path in zips) else None
+        return replace(result, note=note or result.note, boundaries=_boundaries(ranges))
 
     def assemble_chunks(
         self, zips: Sequence[Path], *, doc_id: str, source_file: str, page_count: int

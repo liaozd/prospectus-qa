@@ -15,6 +15,7 @@ check stays its own table and lands in the audit report. No model is called.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from enum import StrEnum
 from typing import Literal
 
@@ -122,6 +123,36 @@ def merge_tables(parsed: ParsedDocument) -> MergeReport:
                 )
             )
     return MergeReport(tables=tables, rejected=rejected)
+
+
+def boundary_split_candidates(
+    parsed: ParsedDocument, report: MergeReport, boundaries: Iterable[int]
+) -> int:
+    """How many logical tables *may* be the tail half of a table a chunk boundary cut.
+
+    A chunked parse cannot see the previous range, so MinerU leaves
+    ``continues_prev`` off the first page of every range and a table cut by a
+    boundary stays two tables — silently, because no flag was ever set for the
+    merge rules to check. A table that starts on a range's first page directly
+    after a page holding a table is counted; it is a bound on what a whole-document
+    parse might have merged, not a verdict on any one of them.
+    """
+    starts = set(boundaries)
+    if not starts:
+        return 0
+    with_tables = {
+        page.page_no
+        for page in parsed.pages
+        if any(block.kind is BlockKind.TABLE and block.table is not None for block in page.blocks)
+    }
+    return sum(
+        1
+        for table in report.tables
+        if table.fragment_count == 1
+        and table.pages
+        and table.pages[0] in starts
+        and table.pages[0] - 1 in with_tables
+    )
 
 
 def _reject_reason(head: LogicalTable, page_no: int, grid: ParsedTable) -> RejectReason | None:

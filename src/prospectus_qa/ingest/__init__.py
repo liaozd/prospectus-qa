@@ -17,6 +17,7 @@ from .merge import (
     MergeReport,
     RejectedPiece,
     RejectReason,
+    boundary_split_candidates,
     merge_tables,
 )
 from .page_labels import (
@@ -94,6 +95,7 @@ __all__ = [
     "TextRange",
     "VerbatimCount",
     "align_page",
+    "boundary_split_candidates",
     "build_sections",
     "candidates_of",
     "canonical_document",

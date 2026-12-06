@@ -19,7 +19,7 @@ from typing import Literal
 from ..config import Settings
 from ..storage.kb import DocumentStats, KnowledgeBase
 from ..text import is_verbatim
-from .merge import merge_tables
+from .merge import boundary_split_candidates, merge_tables
 from .page_labels import label_pages
 from .page_text import PageTextError, canonical_document, fidelity_stats
 from .parser import MineruParser, ParseError, Parser
@@ -53,6 +53,14 @@ class DocumentResult:
     degraded_pages: list[int] = field(default_factory=list)
     """Pages kept without the layout's claims because aligning them failed."""
 
+    boundary_table_candidates: int = 0
+    """Tables starting on a chunk's first page after a page with a table.
+
+    A chunked parse cannot see the previous range, so a table cut by the boundary
+    keeps no continuation flag and stays two tables; this counts what a
+    whole-document parse might have merged.
+    """
+
     parse_source: str = "full"
     """``full`` when MinerU parsed the document in one run, ``chunks`` when ranges were stitched."""
 
@@ -73,13 +81,14 @@ class DocumentResult:
     @property
     def degradation(self) -> dict[str, object]:
         """What this document lost to contract violations; empty when it lost nothing."""
-        if not (self.dropped_blocks or self.degraded_pages or self.off_page_boxes):
+        if not (self.dropped_blocks or self.degraded_pages or self.off_page_boxes or self.boundary_table_candidates):
             return {}
         return {
             "dropped_blocks": self.dropped_blocks,
             "dropped_block_pages": self.dropped_block_pages,
             "degraded_pages": self.degraded_pages,
             "off_page_boxes": self.off_page_boxes,
+            "boundary_table_candidates": self.boundary_table_candidates,
         }
 
 
@@ -169,6 +178,8 @@ def describe_degradation(result: DocumentResult) -> str:
         parts.append(f"pages {_pages(result.degraded_pages)} kept without layout claims")
     if result.off_page_boxes:
         parts.append(f"{result.off_page_boxes} boxes clamped to the page")
+    if result.boundary_table_candidates:
+        parts.append(f"{result.boundary_table_candidates} tables may be cut by a chunk boundary")
     return ", ".join(parts)
 
 
@@ -250,6 +261,7 @@ def _ingest_one(
         dropped_blocks=len(result.dropped),
         dropped_block_pages=sorted({drop.page_no for drop in result.dropped}),
         degraded_pages=[page.page_no for page in canonical.pages if page.degraded],
+        boundary_table_candidates=boundary_split_candidates(parsed, tables, result.boundaries),
         parse_source=result.source,
         parse_chunks=result.chunks,
         parse_note=result.note,

@@ -11,6 +11,7 @@ from prospectus_qa.ingest import (
     ParsedTable,
     ParserInfo,
     RejectReason,
+    boundary_split_candidates,
     merge_tables,
 )
 
@@ -206,3 +207,31 @@ def test_a_logical_table_is_a_pydantic_model_with_defaults() -> None:
 
     assert (table.fragment_count, table.dropped_repeated_headers, table.merged) == (1, 0, False)
     assert table.has_merged_cells is False
+
+
+def prose(text: str) -> ParsedBlock:
+    return ParsedBlock(kind=BlockKind.TEXT, text=text)
+
+
+def test_a_table_on_a_chunk_start_after_a_table_page_is_counted() -> None:
+    # Pages 1-3 are one chunk, 4-6 the next. The table on page 4 continues the one
+    # on page 3, but the parse of chunk 2 cannot see page 3, so no flag was ever set.
+    doc = document(
+        [
+            [prose("前言")],
+            [table([["项目", "金额"], ["营业收入", "100"]])],
+            [table([["项目", "金额"], ["净利润", "10"]])],
+            [table([["项目", "金额"], ["总资产", "300"]])],
+            [prose("之后是正文")],
+            [table([["项目", "金额"], ["负债", "50"]])],
+        ]
+    )
+    report = merge_tables(doc)
+
+    assert boundary_split_candidates(doc, report, (4,)) == 1
+    assert boundary_split_candidates(doc, report, []) == 0
+    assert boundary_split_candidates(doc, report, [4, 4, 4]) == 1
+    # A chunk start after prose is an ordinary table head, not a boundary artifact.
+    assert boundary_split_candidates(doc, report, (6,)) == 0
+    # Page 2's table follows prose on page 1, so it is a real head too.
+    assert boundary_split_candidates(doc, report, (2,)) == 0

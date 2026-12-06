@@ -117,12 +117,14 @@ def test_chunked_parse_asks_for_page_ranges_and_caches_each_one(tmp_path, monkey
     assert [page.page_no for page in result.document.pages] == [1, 2, 3, 4, 5]
     assert [page.blocks[0].text for page in result.document.pages] == [f"page {n}" for n in range(1, 6)]
     assert (result.source, result.chunks) == ("chunks", 3)
+    assert result.boundaries == (3, 5)  # each range's first page is where a table can be cut
     assert (work / "doc" / "chunks" / "1-2" / "doc.zip").is_file()
 
     kit.ranges.clear()
     again = MineruParser(chunk_pages=2).parse_chunks(five_page_pdf, work_dir=work)
     assert kit.ranges == []  # a finished chunk is never parsed twice
     assert again.document.page_count == 5
+    assert again.boundaries == (3, 5)
 
 
 def test_a_chunk_only_run_skips_the_whole_document_attempt(tmp_path, monkeypatch, five_page_pdf) -> None:
@@ -134,6 +136,17 @@ def test_a_chunk_only_run_skips_the_whole_document_attempt(tmp_path, monkeypatch
 
     assert kit.ranges == ["1-2", "3-4", "5-5"]
     assert result.source == "chunks"
+
+
+def test_a_whole_document_parse_has_no_chunk_boundaries(tmp_path, monkeypatch, five_page_pdf) -> None:
+    kit = FakeMineruKit(5)
+    monkeypatch.setattr(parser_module.subprocess, "run", kit)
+    monkeypatch.setattr(parser_module.shutil, "which", lambda _: "/bin/mineru-kit")
+
+    result = MineruParser(chunk_pages=2).parse(five_page_pdf, work_dir=tmp_path / "work")
+
+    assert kit.ranges == ["all"]
+    assert (result.source, result.chunks, result.boundaries) == ("full", 1, ())
 
 
 def test_chunks_assemble_by_absolute_page_number(tmp_path: Path) -> None:
@@ -234,6 +247,7 @@ def test_cached_chunks_are_assembled_without_calling_mineru(tmp_path, monkeypatc
     assert kit.ranges == []  # no child process at all
     assert result.document.page_count == 5
     assert result.note == "assembled from cached page chunks"
+    assert result.boundaries == (3, 5)
 
 
 def test_page_ranges_cover_the_document_once(tmp_path: Path) -> None:

@@ -78,7 +78,7 @@
 - [ ] 9.1 增加 GPU profile 的 compose 服务（vLLM、向量服务、GPU 入库）并固定镜像摘要，验证 `docker compose --profile gpu up -d llm` 后 `/v1/models` 返回预期模型
 - [ ] 9.2 用 50 页实测 `basic` 与 `standard` 档的每页耗时与显存占用，验证两组数字与全量档位决定写入 `docs/spikes.md`
 - [ ] 9.3 在本地 profile 上跑冒烟测试，确认工具调用与结构化输出在 vLLM 上可用（Spike A 门控的后半），验证 8 题冒烟测试通过
-- [ ] 9.4 停掉 LLM 服务后执行全量入库 80 份，验证审计报告显示 80 份完成、失败清单为空或每项都有处理说明
+- [x] 9.4 停掉 LLM 服务后执行全量入库 80 份，验证审计报告显示 80 份完成、失败清单为空或每项都有处理说明（进展 2026-12-06：知识库 80 份 / 32 216 页全部就位，末两轮 `ingest run` 的 totals 分别是 ok 4·failed 0 与 ok 1·failed 0，失败清单为空。入库全程不调用 LLM（MinerU 的 `MINERU_LLM_AIDED_FEATURES_*` 在 `ingest/parser.py` 的 `PINNED_ENV` 里固定关闭），"停掉 LLM 服务"这一前提天然成立。两份文档以局部降级完成并在报告留痕：`08538049` 裁剪 2 个越界内容框、`4bc783ca` 裁剪 1 个（字符画在页面矩形之外，机制与实测见 P3 与 `docs/spikes.md`）。一处需要留意：`f9e84ce0` 入库成功但块文本保真率 0.504，低于其余各份的 0.811–0.986，属 MinerU 对该篇的还原质量，引用仍取自规范页文本故不受影响。存量完整性复核：354 288 个字符区间按 `citation_spot_check` 口径逐字回查，0 处不匹配）
 - [ ] 9.5 串行运行本地与托管两个 profile 的全部变体，验证 `results/local/` 与 `results/hosted/` 各有 answers、指标报告与运行元信息
 - [ ] 9.6 根据变体对比决定校验员与角色拆分是否保留，验证决定与依据已写入根目录 `design.md` 与 README
 

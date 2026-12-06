@@ -15,6 +15,14 @@ Line = tuple[float, float, str]
 Page = tuple[float, float, int, list[Line]]
 """``(width, height, rotation, lines)``."""
 
+UNMAPPABLE = "\x00"
+"""A byte a page counts as a glyph but leaves out of its extracted text.
+
+pdfium drops codes it cannot map while ``count_chars()`` still counts them, so a
+line holding this has one more glyph than a character. Real prospectus pages do
+this with private-use glyph codes; the code points here are what those pages
+carry."""
+
 
 def _stream(lines: list[Line]) -> bytes:
     parts = [b"BT /F1 10 Tf"]

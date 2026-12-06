@@ -19,9 +19,16 @@ from prospectus_qa.ingest import (
     ParsedDocument,
     ParsedPage,
     ParseError,
+    ParseResult,
     ParserInfo,
 )
-from prospectus_qa.ingest.pipeline import citation_spot_check, ingest_corpus, plan_documents
+from prospectus_qa.ingest.pipeline import (
+    AuditReport,
+    DocumentResult,
+    citation_spot_check,
+    ingest_corpus,
+    plan_documents,
+)
 from prospectus_qa.storage import KnowledgeBase
 
 DOCS = ("1111", "1122", "2222", "3333")
@@ -87,7 +94,7 @@ class StubParser:
     def output_zip(self, pdf: Path, work_dir: Path) -> Path:
         return Path(work_dir) / pdf.stem / f"{pdf.stem}.zip"
 
-    def parse(self, pdf: Path, *, work_dir: Path) -> ParsedDocument:
+    def parse(self, pdf: Path, *, work_dir: Path) -> ParseResult:
         self.parse_calls.append(pdf.stem)
         doc = self.documents.get(pdf.stem)
         if doc is None:
@@ -95,12 +102,12 @@ class StubParser:
         zip_path = self.output_zip(pdf, work_dir)
         zip_path.parent.mkdir(parents=True, exist_ok=True)
         zip_path.write_bytes(b"stub")
-        return doc
+        return ParseResult(doc)
 
-    def from_zip(self, zip_path: Path, *, doc_id: str, source_file: str) -> ParsedDocument:
+    def from_zip(self, zip_path: Path, *, doc_id: str, source_file: str) -> ParseResult:
         if doc_id not in self.documents:
             raise ParseError(f"no parse available for {doc_id}")
-        return self.documents[doc_id]
+        return ParseResult(self.documents[doc_id])
 
 
 @pytest.fixture
@@ -152,6 +159,68 @@ def test_a_failing_document_is_isolated_and_reported(tmp_path: Path, corpus) -> 
         assert kb.document_ids() == [DOCS[0]]  # only the good document is stored
 
 
+def test_document_level_breaches_still_fail_the_whole_document(tmp_path: Path, corpus) -> None:
+    pdf_dir, parser = corpus
+    # A parse claiming more pages than its PDF has, and a page rotated by 180°:
+    # neither can be degraded into a half-trusted document.
+    parser.add(pdf_dir, DOCS[0], page_count=2)
+    make_pdf(pdf_dir / f"{DOCS[0]}.PDF", [(200, 100, 0, [(10, 70, "one page only")])])
+    parser.add(pdf_dir, DOCS[1], page_count=1)
+    make_pdf(pdf_dir / f"{DOCS[1]}.PDF", [(200, 100, 180, [(10, 70, "upside down")])])
+
+    with KnowledgeBase(tmp_path / "kb.sqlite") as kb:
+        report = ingest_corpus(plan_documents(pdf_dir, [DOCS[0], DOCS[1]]), kb, parser, tmp_path / "work")
+
+        assert [r.status for r in report.documents] == ["failed", "failed"]
+        assert "the PDF has 1 pages, the parse has 2" in report.documents[0].error
+        assert "rotated by 180" in report.documents[1].error
+        assert kb.document_ids() == []
+
+
+def test_a_degraded_document_still_counts_as_ingested(tmp_path: Path) -> None:
+    report = AuditReport(
+        documents=[
+            DocumentResult(
+                doc_id="a",
+                source_file="a.PDF",
+                status="ok",
+                dropped_blocks=7,
+                dropped_block_pages=[3, 9],
+                degraded_pages=[5],
+                off_page_boxes=12,
+                parse_source="chunks",
+                parse_chunks=3,
+                parse_note="MinerU timed out after 3600s on a.PDF",
+            ),
+            DocumentResult(doc_id="b", source_file="b.PDF", status="ok"),
+            DocumentResult(doc_id="c", source_file="c.PDF", status="failed", error="unreadable"),
+        ]
+    )
+    report.save(tmp_path / "ingest-report.json")
+
+    payload = json.loads((tmp_path / "ingest-report.json").read_text(encoding="utf-8"))
+    assert payload["totals"] == {"ok": 2, "failed": 1, "skipped": 0}
+    assert payload["documents"][0]["degradation"] == {
+        "dropped_blocks": 7,
+        "dropped_block_pages": [3, 9],
+        "degraded_pages": [5],
+        "off_page_boxes": 12,
+    }
+    assert "degradation" not in payload["documents"][1]
+    assert payload["documents"][0]["parse"] == {
+        "source": "chunks",
+        "chunks": 3,
+        "note": "MinerU timed out after 3600s on a.PDF",
+    }
+    assert payload["documents"][1]["parse"] == {"source": "full", "chunks": 1}
+    assert "degradation" not in payload["documents"][2]
+
+    summary = report.summary_lines()
+    assert any(line.startswith("DEGRADED: a") and "pages 3, 9" in line for line in summary)
+    assert any(line.startswith("FAILED: c") for line in summary)
+    assert report.complete is False
+
+
 def test_the_audit_report_lists_every_document_of_the_list(tmp_path: Path, corpus) -> None:
     pdf_dir, parser = corpus
 
@@ -165,6 +234,8 @@ def test_the_audit_report_lists_every_document_of_the_list(tmp_path: Path, corpu
     stats = payload["documents"][0]["stats"]
     assert stats["pages"] == 2 and stats["sections"] == 1
     assert payload["documents"][0]["fidelity_rate"] == 1.0
+    assert payload["documents"][0]["unmapped_glyphs"] == 0
+    assert payload["documents"][0]["parse"] == {"source": "full", "chunks": 1}
     assert report.summary_lines()[-1] == "total 4: 4 ingested, 0 skipped, 0 failed"
 
 

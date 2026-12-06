@@ -34,10 +34,33 @@ def test_missing_yaml_falls_back_to_defaults(tmp_path):
     assert settings.dataset.base_url == DEFAULT_DATASET_BASE_URL
 
 
+def test_ingest_chunk_settings_default_and_override(tmp_path, monkeypatch):
+    settings = load_settings(tmp_path)
+    assert (settings.ingest.mineru_timeout_s, settings.ingest.chunk_pages, settings.ingest.chunk_on_timeout) == (
+        3600.0,
+        120,
+        True,
+    )
+
+    monkeypatch.setenv("PROSPECTUS_QA_INGEST__CHUNK_PAGES", "80")
+    monkeypatch.setenv("PROSPECTUS_QA_INGEST__MINERU_TIMEOUT_S", "900")
+    monkeypatch.setenv("PROSPECTUS_QA_INGEST__CHUNK_ON_TIMEOUT", "false")
+    overridden = load_settings(tmp_path)
+    assert (
+        overridden.ingest.chunk_pages,
+        overridden.ingest.mineru_timeout_s,
+        overridden.ingest.chunk_on_timeout,
+    ) == (80, 900.0, False)
+
+
 def test_committed_settings_agree_with_the_code_defaults():
     settings = load_settings(REPO / "config")
     assert settings.dataset.dir == Path("bs_challenge_financial_14b_dataset")
     assert settings.dataset.base_url == DEFAULT_DATASET_BASE_URL
+    defaults = load_settings(REPO / "nonexistent").ingest
+    assert settings.ingest.mineru_timeout_s == defaults.mineru_timeout_s
+    assert settings.ingest.chunk_pages == defaults.chunk_pages
+    assert settings.ingest.chunk_on_timeout == defaults.chunk_on_timeout
 
 
 def test_load_env_file_does_not_override_the_environment(tmp_path, monkeypatch):

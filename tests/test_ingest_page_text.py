@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from make_pdf import Line, Page, make_pdf
+from make_pdf import UNMAPPABLE, Line, Page, make_pdf
 from pydantic import ValidationError
 
 from prospectus_qa.ingest import (
@@ -26,6 +26,7 @@ from prospectus_qa.ingest import (
     canonical_document,
     extract_pages,
     fidelity_stats,
+    page_text,
 )
 from prospectus_qa.text import is_verbatim
 
@@ -40,6 +41,8 @@ PAGE_TEXT = "First block, line one\r\nand line two\r\nNote under table"
 AROUND_FIRST_TWO_LINES = BBox(x0=0.04, top=0.20, x1=0.50, bottom=0.50)
 AROUND_THE_NOTE = BBox(x0=0.60, top=0.70, x1=0.98, bottom=0.82)
 EMPTY_AREA = BBox(x0=0.60, top=0.40, x1=0.98, bottom=0.50)
+AROUND_THE_SECOND_LINE = BBox(x0=0.04, top=0.35, x1=0.40, bottom=0.50)
+AROUND_THE_TOP_LINE = BBox(x0=0.04, top=0.20, x1=0.50, bottom=0.32)
 
 
 def close(values: tuple[float, ...]):
@@ -81,6 +84,61 @@ def test_read_page_gives_the_text_layer_with_one_box_per_character(tmp_path: Pat
     assert raw.text[21:23] == "\r\n"
     assert raw.boxes[21] == raw.boxes[22]
     assert raw.boxes[21] == close((96.1, 70.0, 96.1, 70.0))
+
+
+def test_a_glyph_left_out_of_the_page_text_does_not_shift_the_others(tmp_path: Path) -> None:
+    page: Page = (200, 100, 0, [(10, 70, f"Head{UNMAPPABLE}line"), (10, 55, "Second line")])
+    _, raw = first_page(tmp_path, page)
+
+    assert UNMAPPABLE not in raw.text
+    assert len(raw.boxes) == len(raw.text)
+    # The blocks of a page after the dropped glyph must still find their own characters.
+    aligned = align_page(raw, layout([text_block("Second line", AROUND_THE_SECOND_LINE)]))
+    block = aligned.blocks[0]
+    assert block.text == "Second line"
+    assert block.parser_verbatim is True
+
+
+def test_text_drawn_beyond_the_page_is_still_citable(tmp_path: Path) -> None:
+    page: Page = (200, 100, 0, [(10, 70, "On the page"), (210, 55, "Off the edge")])
+    _, raw = first_page(tmp_path, page)
+
+    aligned = align_page(raw, layout([text_block("On the page", AROUND_THE_TOP_LINE)]))
+
+    off = [block for block in aligned.blocks if block.source is None]
+    assert [block.text for block in off] == ["Off the edge"]
+    assert off[0].bbox is None  # nothing of it lies on the page, so it has no position
+    assert aligned.off_page_boxes == 1
+    assert is_verbatim(off[0].text, aligned.text)
+
+
+def test_a_block_partly_off_the_page_gets_a_box_at_the_edge(tmp_path: Path) -> None:
+    page: Page = (200, 100, 0, [(190, 55, "Runs past the edge")])
+    _, raw = first_page(tmp_path, page)
+
+    aligned = align_page(raw, layout([]))
+
+    assert aligned.blocks[0].bbox is not None
+    assert aligned.blocks[0].bbox.x1 == 1.0
+    assert aligned.off_page_boxes == 1
+
+
+def test_a_page_that_cannot_be_aligned_keeps_its_text_citable(tmp_path: Path, monkeypatch) -> None:
+    pdf_path, raw = first_page(tmp_path)
+    source = parsed([layout([text_block("First block, line one and line two", AROUND_FIRST_TWO_LINES)])])
+
+    def broken(_raw: RawPage, _layout: ParsedPage) -> CanonicalPage:
+        raise ValueError("the layout does not fit this page")
+
+    monkeypatch.setattr(page_text, "align_page", broken)
+    canonical = page_text.canonical_document(pdf_path, source)
+    page = canonical.pages[0]
+
+    assert page.degraded is True
+    assert page.text == raw.text
+    assert page.blocks and all(block.source is None for block in page.blocks)
+    assert all(is_verbatim(block.text, page.text) for block in page.blocks)
+    assert fidelity_stats(canonical, source).degraded_pages == 1
 
 
 def test_a_block_keeps_its_lines_as_one_range_including_the_line_break(tmp_path: Path) -> None:
@@ -418,3 +476,14 @@ def test_fidelity_stats_count_blocks_by_kind(tmp_path: Path) -> None:
     assert (stats.checked, stats.verbatim, stats.rate) == (2, 1, 0.5)
     assert (stats.without_characters, stats.unclaimed_blocks) == (1, 1)
     assert (stats.unclaimed_chars, stats.page_chars, stats.unclaimed_rate) == (14, 42, 14 / 42)
+
+
+def test_unmapped_glyphs_are_counted_for_the_audit_report(tmp_path: Path) -> None:
+    page: Page = (200, 100, 0, [(10, 70, f"Head{UNMAPPABLE}line"), (10, 55, "Second line")])
+    pdf_path, _ = first_page(tmp_path, page)
+    source = parsed([layout([text_block("Second line", AROUND_THE_SECOND_LINE)])])
+
+    stats = fidelity_stats(canonical_document(pdf_path, source), source)
+
+    assert stats.unmapped_glyphs == 1
+    assert canonical_document(pdf_path, source).pages[0].unmapped_glyphs == 1

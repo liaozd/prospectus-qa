@@ -19,7 +19,7 @@ from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.output import DEFAULT_OUTPUT_TOOL_NAME
 from pydantic_ai.usage import RunUsage
 
-from prospectus_qa.agent import Roles
+from prospectus_qa.agent import Answer, AnswerValue, Roles
 from prospectus_qa.agent.gate import apply_gate, find_similar_fragment
 from prospectus_qa.agent.pipeline import (
     QuestionTrace,
@@ -886,6 +886,60 @@ def test_list_completeness_reworks_a_partial_sibling_set(outline_kb, registry) -
     assert trace.checks and "缺：资产负债表" in trace.checks[0]["detail"]
 
 
+def test_merged_items_are_reworked_into_one_item_per_heading(outline_kb, registry) -> None:
+    four = ["（一）合并财务报表", "合并利润表", "（二）母公司财务报表", "资产负债表"]
+    spans = [f"{DOCS}:1:2", f"{DOCS}:1:3", f"{DOCS}:2:0", f"{DOCS}:2:1"]
+    quotes = dict(zip(spans, four))
+    # every heading is cited, but two of them are swallowed into one item each
+    merged = draft_spec(
+        answer_text="```json\n{\"answer\": \"类别如下\"}",
+        answer_type="list",
+        number=None,
+        unit=None,
+        spans=spans,
+        quotes=quotes,
+        items=["（一）合并财务报表（二）母公司财务报表", "合并利润表 资产负债表"],
+    )
+    complete = draft_spec(
+        answer_text="财务报表类别如下。",
+        answer_type="list",
+        number=None,
+        unit=None,
+        spans=spans,
+        quotes=quotes,
+        items=four,
+    )
+    roles = Roles(
+        specialist=scripted_specialist([
+            {"__tool__": ("find_section_tool", {"title": "财务会计信息"})},
+            {"__tool__": ("list_section_tool", {"section_no": 1})},
+            {"found": True, "notes": "标题清单", "key_spans": spans},
+        ]),
+        answerer=scripted_other(Draft, [merged, complete]),
+        verifier=scripted_other(Verification, [SUPPORTED, SUPPORTED]),
+        settings=None,
+    )
+    trace = QuestionTrace(question_id="q1")
+    answer = run(outline_kb, registry, roles, "列出苏州东微半导体财务报表的全部类别。", trace=trace)
+
+    assert answer.items == four
+    assert "共 4 项" in answer.answer
+    assert trace.checks and "合并成了一项" in trace.checks[0]["detail"]
+
+    # a heading with a note of its own is not a merge: nothing is reworked
+    from prospectus_qa.agent.gate import GateOutcome
+    from prospectus_qa.agent.pipeline import _list_completeness_failure
+    from prospectus_qa.agent.roles import EvidenceEntry
+
+    evidence = {
+        span: EvidenceEntry(span=span, kind="title", page_no=1, text=text, section="财务会计信息")
+        for span, text in zip(spans, four)
+    }
+    noted = draft_spec(answer_text="类别如下。", answer_type="list", number=None, unit=None, spans=spans, quotes=quotes, items=four[:3] + ["资产负债表：母公司口径"])
+    kept = _list_completeness_failure(Draft(**noted), evidence, GateOutcome(citations=[], kept=spans, replaced=[], dropped=[]))
+    assert "合并成了一项" not in (kept or "")
+
+
 def test_list_completeness_ignores_untouched_levels() -> None:
     from prospectus_qa.agent.gate import GateOutcome
     from prospectus_qa.agent.pipeline import _list_completeness_failure
@@ -921,3 +975,143 @@ def test_list_completeness_ignores_untouched_levels() -> None:
     gate = GateOutcome(citations=[], kept=["d:2:0", "d:2:1"], replaced=[], dropped=[])
     failure = _list_completeness_failure(partial, evidence, gate)
     assert failure is not None and "政策风险" in failure
+
+
+# --- P0 7.5: ablation variants (verifier off, single agent, retrieval) ---
+
+from prospectus_qa.eval.metrics import compare_reports, evaluate
+
+
+def test_verifier_off_skips_the_verifier(outline_kb, registry) -> None:
+    from pydantic_ai import Agent as _Agent
+    from pydantic_ai.models.function import FunctionModel
+
+    def boom(messages, agent_info=None):
+        raise AssertionError("the verifier must not run when the switch is off")
+
+    roles = Roles(
+        specialist=scripted_specialist([
+            {"__tool__": ("find_section_tool", {"title": "财务会计信息"})},
+            {"__tool__": ("list_section_tool", {"section_no": 1})},
+            {"found": True, "notes": "", "key_spans": [f"{DOCS}:1:2", f"{DOCS}:1:3", f"{DOCS}:2:0", f"{DOCS}:2:1"]},
+        ]),
+        answerer=scripted_other(
+            Draft,
+            [draft_spec(
+                answer_text="类别如下。",
+                answer_type="list",
+                number=None,
+                unit=None,
+                spans=[f"{DOCS}:1:2", f"{DOCS}:1:3", f"{DOCS}:2:0", f"{DOCS}:2:1"],
+                quotes={
+                    f"{DOCS}:1:2": "（一）合并财务报表",
+                    f"{DOCS}:1:3": "合并利润表",
+                    f"{DOCS}:2:0": "（二）母公司财务报表",
+                    f"{DOCS}:2:1": "资产负债表",
+                },
+                items=["（一）合并财务报表", "合并利润表", "（二）母公司财务报表", "资产负债表"],
+            )],
+        ),
+        verifier=_Agent(FunctionModel(boom), output_type=Verification, retries=1),
+        settings=None,
+        variants={"verifier": False},
+    )
+    answer = run(outline_kb, registry, roles, "列出苏州东微半导体财务报表的全部类别。")
+    assert answer.answer_type == "list"
+    assert len(answer.citations) == 4
+    assert answer.answer == "共 4 项。类别如下。"
+
+
+def test_single_agent_variant_answers_in_one_loop(outline_kb, registry) -> None:
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.output import DEFAULT_OUTPUT_TOOL_NAME
+    from pydantic_ai.usage import RunUsage
+    from test_agent_sql_pipeline import USAGE
+
+    from prospectus_qa.agent.roles import SpecialistDeps, register_specialist_tools
+
+    script = [
+        {"__tool__": ("find_section_tool", {"title": "财务会计信息"})},
+        {"__tool__": ("list_section_tool", {"section_no": 1})},
+        {
+            "answer": "类别如下。",
+            "answer_type": "list",
+            "number": None,
+            "unit": None,
+            "items": ["（一）合并财务报表", "合并利润表", "（二）母公司财务报表", "资产负债表"],
+            "cited_spans": [
+                {"span": f"{DOCS}:1:2", "quote": "（一）合并财务报表"},
+                {"span": f"{DOCS}:1:3", "quote": "合并利润表"},
+                {"span": f"{DOCS}:2:0", "quote": "（二）母公司财务报表"},
+                {"span": f"{DOCS}:2:1", "quote": "资产负债表"},
+            ],
+            "confidence": 0.8,
+        },
+    ]
+    calls = {"n": 0}
+
+    def model_fn(messages, agent_info=None):
+        entry = script[min(calls["n"], len(script) - 1)]
+        calls["n"] += 1
+        if isinstance(entry, dict) and "__tool__" in entry:
+            name, args = entry["__tool__"]
+            return ModelResponse(parts=[ToolCallPart(tool_name=name, args=args)], usage=RunUsage(**USAGE))
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name=DEFAULT_OUTPUT_TOOL_NAME, args=entry)], usage=RunUsage(**USAGE)
+        )
+
+    agent = Agent(FunctionModel(model_fn), output_type=Draft, deps_type=SpecialistDeps, retries=1)
+    register_specialist_tools(agent)
+    roles = Roles(
+        specialist=scripted_specialist([{"found": False}]),
+        answerer=scripted_other(Draft, []),
+        verifier=scripted_other(Verification, []),
+        settings=None,
+        single_agent=agent,
+        variants={"single_agent": True, "verifier": False},
+    )
+    trace = QuestionTrace(question_id="q1")
+    answer = run(outline_kb, registry, roles, "列出苏州东微半导体财务报表的全部类别。", trace=trace)
+    assert answer.answer_type == "list"
+    assert len(answer.citations) == 4
+    assert trace.specialist.get("variant") == "single_agent"
+    # the normal specialist never ran: its script would have reported not found
+    assert not any(event.get("role") == "specialist" for event in trace.log)
+
+
+def test_hybrid_retrieval_variant_is_refused_loudly(sample_kb, registry) -> None:
+    roles = Roles(
+        specialist=scripted_specialist([{"found": False}]),
+        answerer=scripted_other(Draft, []),
+        verifier=scripted_other(Verification, []),
+        settings=None,
+        variants={"retrieval": "hybrid"},
+    )
+    with pytest.raises(ValueError, match="task 4.11"):
+        asyncio.run(
+            answer_batch(sample_kb, registry, roles, [("q1", "问题")], traces_dir=None)
+        )
+
+
+def test_compare_reports_rows_align() -> None:
+    from prospectus_qa.eval.gold import GoldItem
+
+    golds = [
+        GoldItem(question_id="q1", question="数值题", category="number", value=100.0, unit="元", reviewed=True)
+    ]
+    answers = [
+        Answer(
+            question_id="q1",
+            answer="100 元。",
+            answer_type="number",
+            value=AnswerValue(number=100.0, unit="元"),
+            citations=[],
+        )
+    ]
+    report = evaluate(answers, golds)
+    rows = compare_reports({"full": report, "verifier_off": report})
+    assert set(rows) == {"full", "verifier_off"}
+    assert set(rows["full"]) == set(rows["verifier_off"])
+    assert rows["full"]["count"] == 1

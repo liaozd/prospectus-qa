@@ -39,6 +39,10 @@ class Endpoint(BaseModel):
     api_key_env: str | None = None
     # Merged into every request body, for example {"enable_thinking": false}.
     extra_body: dict[str, Any] = Field(default_factory=dict)
+    # True when an environment variable replaced ``base_url`` (see
+    # ``_apply_base_url_env``): that address is the operator's own and is
+    # reported only by digest.
+    from_environment: bool = False
 
     @field_validator("base_url")
     @classmethod
@@ -135,7 +139,9 @@ def _apply_base_url_env(config: ModelsConfig) -> None:
         for profile in config.profiles.values():
             endpoint: Endpoint = getattr(profile, field)
             try:
-                replaced = endpoint.model_validate({**endpoint.model_dump(), "base_url": value.rstrip("/")})
+                replaced = endpoint.model_validate(
+                    {**endpoint.model_dump(), "base_url": value.rstrip("/"), "from_environment": True}
+                )
             except ValidationError as exc:
                 raise ModelConfigError(f"{env} is not a usable base_url: {exc}") from exc
             setattr(profile, field, replaced)

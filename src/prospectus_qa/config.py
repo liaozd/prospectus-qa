@@ -47,6 +47,20 @@ class IngestSettings(BaseModel):
     work_dir: Path = Path("artifacts/parse")
     report_path: Path = Path("artifacts/ingest-report.json")
 
+    mineru_timeout_s: float = 3600.0
+    """How long one MinerU run gets for a document before it is retried in chunks."""
+
+    chunk_pages: int = 120
+    """Pages per MinerU run when a document is parsed in chunks.
+
+    Chunking is what makes a slow document resumable: each range's output is cached
+    on its own, so a rerun only re-parses the ranges that are missing. ``ingest
+    run --chunk-pages N`` parses in chunks from the start instead of only after a
+    whole-document parse runs out of time."""
+
+    chunk_on_timeout: bool = True
+    """Fall back to chunked parsing when a whole-document parse times out."""
+
 
 class LinkingSettings(BaseModel):
     """Where the derived entity-linking ground tables land (gitignored artifacts).

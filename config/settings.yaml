@@ -19,3 +19,9 @@ ingest:
   kb_path: artifacts/kb/kb.sqlite
   work_dir: artifacts/parse
   report_path: artifacts/ingest-report.json
+  # How long one mineru-kit run gets for a document. When a whole-document parse
+  # runs out of time and chunk_on_timeout is on, the document is parsed again in
+  # page ranges of chunk_pages, each cached on its own so a rerun resumes.
+  mineru_timeout_s: 3600
+  chunk_pages: 120
+  chunk_on_timeout: true

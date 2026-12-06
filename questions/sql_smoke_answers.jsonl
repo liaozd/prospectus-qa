@@ -1,0 +1,6 @@
+{"question_id": "s1", "expected_route": "sql", "expected_answer_type": "number", "expected_value": "185.50 元", "note": "点查：A股票日行情表 股票代码+交易日 索引命中；答案应注明交易日 20211231"}
+{"question_id": "s2", "expected_route": "sql", "expected_answer_type": "number", "expected_value": "243（unit=null，天数不在 schema 单位枚举内）", "note": "聚合：count(*)，交易日 LIKE '2021%' 走代码索引"}
+{"question_id": "s3", "expected_route": "sql", "expected_answer_type": "text", "expected_value": "中信行业分类=电力及公用事业；申万行业分类=公用事业", "note": "双口径：问题未指明分类标准，答案必须分别给出两种标准的行业名（5.3 纪律）"}
+{"question_id": "s4", "expected_route": "sql", "expected_answer_type": "refusal", "expected_value": "拒答：数据库无该记录", "note": "空结果：20220104 超出数据范围（20190102–20211231），拒答且 sql 字段应写证明为空的查询原文"}
+{"question_id": "s5", "expected_route": "sql", "expected_answer_type": "number", "expected_value": "70 条", "note": "跨表聚合：基金股票持仓明细 按代码+年份过滤（全表扫描约 0.06s）"}
+{"question_id": "s6", "expected_route": "sql", "expected_answer_type": "number", "expected_value": "-1.20%", "note": "派生计算：涨跌幅 =(2050-2075)/2075；应由 SQL 表达式或 calc 完成，不得心算；答案注明计算式"}

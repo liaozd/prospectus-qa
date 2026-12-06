@@ -39,7 +39,15 @@ from ..ingest import Registry
 from ..text import normalize_for_match
 from .gate import GateOutcome, apply_gate
 from .linking import EntityLinks, EntityResolver, derive_ground_tables
-from .roles import Draft, EvidenceEntry, Roles, SpecialistDeps, SpecialistReport, Verification
+from .roles import (
+    Draft,
+    EvidenceEntry,
+    Roles,
+    SpecialistDeps,
+    SpecialistReport,
+    Verification,
+    variant_flag,
+)
 from .router import RouterDecision, RouteVerdict, decide_route, router_prompt
 from .routing import resolve_company
 from .schema import Answer, AnswerValue, Citation, TokenUsage
@@ -369,6 +377,59 @@ async def answer_question(
             return _stamp(_refusal(question_id, "知识库中未收录该公司，无法回答。", route="none"))
 
     entry = registry.lookup(decision.doc_id)
+
+    if variant_flag(roles, "single_agent"):
+        # the ablation: one agent reads and drafts in the same loop; the sql
+        # leg (when hybrid) still runs through the SQL specialist
+        deps = SpecialistDeps(kb=kb, doc_id=decision.doc_id)
+        prompt = _single_agent_prompt(question, decision.issuer_full)
+
+        async def single_call(text: str, meter: dict[str, int]):
+            return await roles.single_agent.run(
+                text, deps=deps, usage_limits=_specialist_limits(meter), **(roles.settings or {})
+            )
+
+        try:
+            single_result = await _call(question_id, "single_agent", partial(single_call, prompt), usage)
+            _book(usage, single_result.usage.input_tokens, single_result.usage.output_tokens)
+            trace.log.extend(_message_events("single_agent", single_result.all_messages()))
+            preset: Draft = single_result.output
+        except UsageLimitExceeded:
+            trace.log.extend(_tool_log_events(deps))
+            trace.specialist = {"variant": "single_agent", "stopped": "step limit"}
+            _close()
+            return _stamp(_refusal(question_id, "作答阶段超出请求预算，未能完成回答。", route="doc"))
+        except Exception as exc:  # noqa: BLE001 - one refusal, not a crashed batch
+            trace.log.extend(_tool_log_events(deps))
+            trace.specialist = {"variant": "single_agent", "error": str(exc)[:200]}
+            _close()
+            return _stamp(_refusal(question_id, "检索阶段内部错误，未能完成回答。", route="doc"))
+        sql_deps: SqlDeps | None = None
+        if hybrid:
+            sql_deps, refusal = await _run_sql_leg(
+                question_id, question, roles, dataset_db, router_decision, trace, usage, model_settings
+            )
+            if refusal is not None:
+                trace.sql["hybrid_fallback"] = "数据库一侧无可用结果，仅按招股书作答"
+                trace.route["route"] = "doc"
+        trace.specialist["variant"] = "single_agent"
+        answer = await _draft_answer(
+            question_id,
+            question,
+            kb,
+            roles,
+            usage,
+            trace,
+            model_settings,
+            evidence_pack=[],
+            deps=deps,
+            sql_deps=sql_deps,
+            route="hybrid" if sql_deps is not None else "doc",
+            preset_draft=preset,
+        )
+        _close()
+        return _stamp(answer)
+
     prompt = _specialist_prompt(question, decision.issuer_full)
     held: dict[str, SpecialistDeps] = {}
 
@@ -608,14 +669,19 @@ async def _draft_answer(
     deps: SpecialistDeps | None,
     sql_deps: SqlDeps | None,
     route: str,
+    preset_draft: Draft | None = None,
 ) -> Answer:
     """The shared draft loop: answer from the evidence (and any SQL result),
     gate the document citations, and let the verifier send it back once.
 
     A sql route has no document evidence to gate: its provenance is the query,
-    and the verifier judges the draft against the query's rows.
+    and the verifier judges the draft against the query's rows. ``preset_draft``
+    feeds a draft from outside (the single-agent variant) through the same
+    checks; the ``verifier`` switch off means the loop's verdict is the gate
+    and the deterministic checks alone.
     """
     doc_mode = deps is not None
+    verify_enabled = bool(variant_flag(roles, "verifier"))
     prompt = _answerer_prompt(question, evidence_pack, sql_deps)
     verifier_reason = ""
     rework_note = ""
@@ -642,16 +708,19 @@ async def _draft_answer(
         return await roles.verifier.run(text, usage_limits=_UsageMeter(meter=meter), model_settings=model_settings)
 
     for _attempt in range(2):
-        notes = "；".join(note for note in (verifier_reason, rework_note) if note)
-        suffix = f"\n\n上一稿被驳回：{notes}\n{_REDRAFT_RULES}" if notes else ""
-        try:
-            draft_result = await _call(question_id, "answerer", partial(answerer_call, prompt + suffix), usage)
-        except UsageLimitExceeded:
-            draft_stopped = True  # the draft looped past its budget; nothing it wrote is a draft
-            break
-        _book(usage, draft_result.usage.input_tokens, draft_result.usage.output_tokens)
-        trace.log.extend(_message_events("answerer", draft_result.all_messages()))
-        draft: Draft = draft_result.output
+        if preset_draft is not None:
+            draft = preset_draft  # the single-agent variant drafted while reading
+        else:
+            notes = "；".join(note for note in (verifier_reason, rework_note) if note)
+            suffix = f"\n\n上一稿被驳回：{notes}\n{_REDRAFT_RULES}" if notes else ""
+            try:
+                draft_result = await _call(question_id, "answerer", partial(answerer_call, prompt + suffix), usage)
+            except UsageLimitExceeded:
+                draft_stopped = True  # the draft looped past its budget; nothing it wrote is a draft
+                break
+            _book(usage, draft_result.usage.input_tokens, draft_result.usage.output_tokens)
+            trace.log.extend(_message_events("answerer", draft_result.all_messages()))
+            draft: Draft = draft_result.output
 
         if draft.answer_type == "text" and draft.number is not None:
             # The model filled in the number and its unit and still filed the
@@ -696,6 +765,10 @@ async def _draft_answer(
             trace.checks.append({"check": "deterministic", "action": "rework", "detail": failure[:200]})
             continue  # straight back to the answerer; no verifier round needed
 
+        if not verify_enabled:
+            # the ablation: the gate and the deterministic checks are the whole net
+            break
+
         verifier_prompt = (
             _verifier_prompt(question, draft, gate_outcome.citations)
             if doc_mode
@@ -726,6 +799,23 @@ async def _draft_answer(
     )
     trace.draft = (draft.model_dump() | draft_notes) if draft else {}
     return answer
+
+
+def _single_agent_prompt(question: str, issuer: str) -> str:
+    """The one-agent variant's prompt: read like the specialist, answer like
+    the answerer — the handoff the variant removes is the only difference."""
+    return (
+        _specialist_prompt(question, issuer)
+        + "\n\n读完证据后不要输出检索结论，直接作答。输出 JSON 字段：\n"
+        "answer 直接回答所问；answer_type 用 number/text/list/refusal——答案是数值就用 number 并把数值与单位填进 number/unit"
+        "（单位仅限 元/万元/亿元/%/股，万股换算为股），即使题目问了两个数值也用 number，最主要的一个进 number/unit；\n"
+        "answer 与 items 里写到的每个数字、每个事实都必须有引用支撑：cited_spans 引用工具结果里的 span（原样复制），"
+        "每个 span 配 quote，从页面原文逐字复制包含所用事实的完整句子，可以超过一行；\n"
+        "列表题把每项放进 items（直接取原文条目，不改写），不要为此调用计算器；"
+        "需要算术时调用计算器工具，不要心算；\n"
+        "财务数据分合并与母公司两种口径时分别给出数值与引用；"
+        "证据显示所问信息是占位符（如【】）或文中未披露时用 refusal 并说明。"
+    )
 
 
 def _route_trace(decision: RouterDecision, verdict: RouteVerdict | None) -> dict:
@@ -1005,9 +1095,27 @@ def _list_completeness_failure(
     cited = [evidence[span] for span in gate.kept if span in evidence]
     if not cited or any(entry.kind != _HEADING_KIND for entry in cited):
         return None
-    items = {normalize_for_match(item) for item in draft.items}
+    normalized_items = [normalize_for_match(item) for item in draft.items]
+    items = set(normalized_items)
     if any(normalize_for_match(entry.text) not in items for entry in cited):
-        return None  # an item is not the cited heading verbatim: not an enumeration of this tree
+        # Not an item-per-heading list. When one item swallows several cited
+        # headings, the headings were merged into groups (a category with all
+        # its titles in one string) and the list is no longer the enumeration
+        # the evidence shows; one heading plus a note of its own is fine.
+        merged = [
+            item for item in normalized_items
+            if sum(normalize_for_match(entry.text) in item for entry in cited) > 1
+        ]
+        if not merged:
+            return None  # not an enumeration of this tree
+        example = next(
+            entry.text for entry in cited
+            if any(normalize_for_match(entry.text) in item for item in merged)
+        )
+        return (
+            f"列表把多个条目合并成了一项——有 {len(merged)} 个 item 各含不止一个被引用的标题（如「{example}」与其他标题写在了一起）。"
+            "请每个被引用的标题各成一项、逐字照抄，不合并、不加类别前缀；answer 只写一句中文概括。"
+        )
     pool: dict[str, dict[str, EvidenceEntry]] = {}
     for entry in evidence.values():
         if entry.kind == _HEADING_KIND:
@@ -1214,6 +1322,11 @@ async def answer_batch(
                 f"warning: dataset database not found at {dataset_db}; routing falls back to doc_only",
                 flush=True,
             )
+    if variant_flag(roles, "retrieval") != "lexical":
+        raise ValueError(
+            f"retrieval={variant_flag(roles, 'retrieval')} needs the vector index (task 4.11, deferred); "
+            "only lexical retrieval exists today"
+        )
     answers: list[Answer] = []
     for question_id, question in questions:
         trace = QuestionTrace(question_id=question_id)

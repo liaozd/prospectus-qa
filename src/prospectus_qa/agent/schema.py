@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 
 class TokenUsage(BaseModel):
@@ -112,6 +112,26 @@ def read_questions(path: Path) -> list[tuple[str, str]]:
     return pairs
 
 
+def read_answers(path: Path) -> list[Answer]:
+    """The answers of a JSONL file, validated, in file order.
+
+    A line that is not a valid answer is an ``AnswerError`` naming the file
+    and the line, so a scoring run stops on the broken line instead of
+    quietly skipping it.
+    """
+    answers: list[Answer] = []
+    with open(path, encoding="utf-8") as handle:
+        for line_no, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            try:
+                answers.append(Answer.model_validate_json(line))
+            except ValidationError as exc:
+                reason = str(exc).splitlines()[-1].strip()
+                raise AnswerError(f"{path}:{line_no}: not a valid answer ({reason})") from exc
+    return answers
+
+
 def write_answers(path: Path, answers: list[Answer]) -> None:
     """One answer object per line, in the order given."""
     path = Path(path)
@@ -127,6 +147,7 @@ __all__ = [
     "Citation",
     "TokenUsage",
     "check_discipline",
+    "read_answers",
     "read_questions",
     "write_answers",
 ]

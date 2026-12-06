@@ -285,18 +285,7 @@ def build_answerer(clients: ModelClients) -> Agent[None, Draft]:
     """The answerer: drafts from the evidence pack and may call calc."""
 
     agent: Agent[None, Draft] = Agent(clients.chat, output_type=Draft, retries=1)
-
-    @agent.tool_plain
-    def calc_tool(expression: str) -> str:
-        """Evaluate an arithmetic expression exactly; supports 元/万元/亿元/股/% and growth(cur, base)."""
-        from .calc import CalcError
-        from .calc import calc as evaluate
-
-        try:
-            return evaluate(expression).display
-        except CalcError as exc:
-            return f"calc error: {exc}"
-
+    register_calc_tool(agent)
     return agent
 
 
@@ -316,9 +305,72 @@ class Roles:
     """The database specialist (P1); None keeps the pipeline on P0's doc-only path."""
     routing: str = "auto"
     """``auto`` routes between document and database; ``doc_only`` restores P0."""
+    variants: Any = None
+    """Ablation switches, defaults per ``DEFAULT_VARIANTS``: ``verifier`` off
+    lets an ungated-by-verifier draft through, ``single_agent`` collapses the
+    read and draft steps into one agent, ``retrieval`` picks the search channel
+    (``hybrid`` needs the deferred vector index and refuses until then)."""
+    single_agent: Any = None
+    """The one-agent ablation agent (reads and drafts in the same loop); built
+    always, used only when the ``single_agent`` variant is on."""
 
 
-def build_roles(clients: ModelClients, routing: str = "auto") -> Roles:
+DEFAULT_VARIANTS = {"verifier": True, "single_agent": False, "retrieval": "lexical"}
+
+VARIANT_NAMES = tuple(DEFAULT_VARIANTS)
+"""The switches ``run.py --variant`` accepts."""
+
+BOOLEAN_VARIANTS = ("verifier", "single_agent")
+"""Switches that are on or off; ``retrieval`` takes the name of a search channel."""
+
+RETRIEVAL_MODES = ("lexical",)
+"""Search channels that exist today; ``hybrid`` arrives with the vector index (task 4.11)."""
+
+
+def effective_variants(roles: Roles) -> dict:
+    """Every switch with the value in effect: the defaults under the run's own choices."""
+    variants = dict(DEFAULT_VARIANTS)
+    if roles.variants:
+        variants.update(roles.variants)
+    return variants
+
+
+def variant_flag(roles: Roles, name: str):
+    return effective_variants(roles)[name]
+
+
+def build_single_agent(clients: ModelClients) -> Agent[SpecialistDeps, Draft]:
+    """The ablation variant: one agent that reads and drafts in the same loop.
+
+    Same five reading tools as the specialist, but it owes the pipeline a Draft
+    instead of a report, so the read-then-answer handoff disappears. Kept for
+    the comparison the assignment asks for, not as the default.
+    """
+    agent: Agent[SpecialistDeps, Draft] = Agent(
+        clients.chat,
+        output_type=Draft,
+        deps_type=SpecialistDeps,
+        retries=1,
+    )
+    register_specialist_tools(agent)
+    register_calc_tool(agent)
+    return agent
+
+
+def register_calc_tool(agent: Agent) -> None:
+    @agent.tool_plain
+    def calc_tool(expression: str) -> str:
+        """Evaluate an arithmetic expression exactly; supports 元/万元/亿元/股/% and growth(cur, base)."""
+        from .calc import CalcError
+        from .calc import calc as evaluate
+
+        try:
+            return evaluate(expression).display
+        except CalcError as exc:
+            return f"calc error: {exc}"
+
+
+def build_roles(clients: ModelClients, routing: str = "auto", variants: dict | None = None) -> Roles:
     """The agents of one profile, built once and reused per question."""
     return Roles(
         specialist=build_specialist(clients),
@@ -328,4 +380,6 @@ def build_roles(clients: ModelClients, routing: str = "auto") -> Roles:
         router=build_router(clients),
         sql_specialist=build_sql_specialist(clients),
         routing=routing,
+        variants=variants,
+        single_agent=build_single_agent(clients),
     )

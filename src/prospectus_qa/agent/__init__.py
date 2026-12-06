@@ -23,6 +23,7 @@ from .schema import (
     Citation,
     TokenUsage,
     check_discipline,
+    read_answers,
     read_questions,
     write_answers,
 )
@@ -73,6 +74,7 @@ __all__ = [
     "find_sections",
     "list_section",
     "page_headings",
+    "read_answers",
     "read_page",
     "read_questions",
     "read_table",

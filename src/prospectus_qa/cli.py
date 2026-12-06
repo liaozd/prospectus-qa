@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 from prospectus_qa.agent import (
@@ -19,6 +21,7 @@ from prospectus_qa.agent import (
     answer_batch,
     build_roles,
     check_discipline,
+    read_answers,
     read_questions,
     write_answers,
 )
@@ -31,6 +34,12 @@ from prospectus_qa.agent.linking import (
     merge_link_draft,
     save_entity_links,
 )
+from prospectus_qa.agent.roles import (
+    BOOLEAN_VARIANTS,
+    DEFAULT_VARIANTS,
+    RETRIEVAL_MODES,
+    VARIANT_NAMES,
+)
 from prospectus_qa.config import Settings, load_env_file, load_settings, resolve_config_dir
 from prospectus_qa.data.download import Downloader, DownloadError, HttpDownloader
 from prospectus_qa.data.ensure import DataError, EnsureReport, ensure_data
@@ -42,6 +51,8 @@ from prospectus_qa.data.manifest import (
     build_manifest,
     find_problems,
 )
+from prospectus_qa.eval.gold import GoldError, GoldItem, load_gold
+from prospectus_qa.eval.metrics import Report, compare_reports, evaluate, format_comparison
 from prospectus_qa.ingest.pipeline import run_ingestion
 from prospectus_qa.ingest.registry import (
     COVER_PAGES,
@@ -54,10 +65,25 @@ from prospectus_qa.ingest.registry import (
 )
 from prospectus_qa.llm.client import ModelClients
 from prospectus_qa.llm.config import MODELS_FILENAME, ModelConfigError, ModelsConfig
+from prospectus_qa.runinfo import (
+    GoldFileInfo,
+    KnowledgeBaseInfo,
+    RunMetadataError,
+    build_run_metadata,
+    evaluation_record,
+    file_digest,
+    load_run_metadata,
+    run_metadata_path,
+    utc_now,
+    write_run_metadata,
+)
 from prospectus_qa.storage import KnowledgeBase
 
 # Everything a command reports as one readable error line instead of a traceback.
 DATA_ERRORS = (ManifestError, DataError, DownloadError)
+MANAGEMENT_ERRORS = (*DATA_ERRORS, ModelConfigError, GoldError, AnswerError, RunMetadataError)
+"""What ``python -m prospectus_qa`` reports on one line: data, model configuration,
+a broken gold line, a broken answers line, a broken run metadata file."""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -89,6 +115,20 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="auto routes between prospectus and database; doc_only restores P0's document-only behavior",
     )
+    parser.add_argument(
+        "--variant",
+        action="append",
+        metavar="NAME=VALUE",
+        help=(
+            "turn an ablation switch for this run, repeatable: "
+            f"{'/'.join(BOOLEAN_VARIANTS)}=on|off, retrieval={'|'.join(RETRIEVAL_MODES)}"
+        ),
+    )
+    parser.add_argument(
+        "--traces",
+        type=Path,
+        help="directory for the per-question traces (default: next to the ingest report)",
+    )
     return parser
 
 
@@ -99,12 +139,24 @@ QA_COMPONENTS = ["docs"]
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the QA pipeline. Entry point for ``run.py`` and the ``prospectus-qa`` script."""
-    args = build_parser().parse_args(argv)
+    """Run the QA pipeline. Entry point for ``run.py`` and the ``prospectus-qa`` script.
+
+    The answers are followed by their run metadata (``answers.run.json``): the
+    profile, the models, the configuration digests and the code version, so a
+    report on these answers can say what produced them.
+    """
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        variants = parse_variants(args.variant)
+    except ValueError as exc:
+        parser.error(str(exc))
     load_env_file()
+    started_at = utc_now()
     config_dir = resolve_config_dir()
     settings = load_settings(config_dir)
-    kb_path = Path(args.kb) if hasattr(args, "kb") and args.kb else settings.ingest.kb_path
+    kb_path = settings.ingest.kb_path
+    traces = Path(args.traces) if args.traces else settings.ingest.report_path.parent / "traces"
     try:
         components = list(QA_COMPONENTS)
         if args.routing == "auto":
@@ -113,22 +165,26 @@ def main(argv: list[str] | None = None) -> int:
         if not kb_path.exists():
             raise DataError(f"no knowledge base at {kb_path}; run `python -m prospectus_qa ingest run` first")
         models = ModelsConfig.load(config_dir / MODELS_FILENAME)
-        profile = models.profile(args.profile)
+        profile_name = models.selected(args.profile)
+        profile = models.profile(profile_name)
         registry = Registry([])
         registry_path = config_dir / REGISTRY_FILENAME
         if registry_path.exists():
             registry = load_registry(registry_path)
         clients = ModelClients(profile, models.decode)
-        roles = build_roles(clients, routing=args.routing)
+        roles = build_roles(clients, routing=args.routing, variants=variants)
         questions = read_questions(Path(args.input))
-        traces = settings.ingest.report_path.parent / "traces"
         dataset_db = settings.dataset.dir / DATASET_DB_RELATIVE
         links_path = config_dir / ENTITY_LINKS_FILENAME
         links = load_entity_links(links_path) if links_path.exists() else None
+        # A run that is interrupted must not leave its old answers described by
+        # an old record: the sidecar goes first and comes back with the answers.
+        run_metadata_path(Path(args.output)).unlink(missing_ok=True)
         with KnowledgeBase(kb_path) as kb:
             answers = asyncio.run(
                 answer_batch(kb, registry, roles, questions, traces_dir=traces, dataset_db=dataset_db, links=links)
             )
+            kb_counts = kb.counts()
         for answer in answers:
             try:
                 check_discipline(answer)
@@ -137,8 +193,31 @@ def main(argv: list[str] | None = None) -> int:
                 answer.answer = f"回答未通过输出纪律检查（{exc}），为避免误导拒绝作答。"
                 answer.citations = []
         write_answers(Path(args.output), answers)
+        sidecar = run_metadata_path(Path(args.output))
+        write_run_metadata(
+            sidecar,
+            build_run_metadata(
+                profile_name=profile_name,
+                models=models,
+                routing=args.routing,
+                variants={**DEFAULT_VARIANTS, **variants},
+                questions_path=Path(args.input),
+                question_count=len(questions),
+                output_path=Path(args.output),
+                traces_dir=traces,
+                config_dir=config_dir,
+                knowledge_base=kb_path,
+                kb_counts=kb_counts,
+                answer_types=dict(Counter(answer.answer_type for answer in answers)),
+                routes=dict(Counter(answer.route for answer in answers)),
+                started_at=started_at,
+            ),
+        )
         refused = sum(a.answer_type == "refusal" for a in answers)
-        print(f"answered {len(answers)} question(s) ({refused} refusals); traces: {traces}")
+        print(
+            f"answered {len(answers)} question(s) ({refused} refusals); "
+            f"traces: {traces}; run metadata: {sidecar}"
+        )
         return 0
     except DATA_ERRORS as exc:
         return _fail(exc)
@@ -230,6 +309,21 @@ def build_management_parser() -> argparse.ArgumentParser:
     ingest_run.add_argument(
         "--force", action="store_true", help="rebuild the knowledge base from scratch instead of resuming"
     )
+    ingest_run.add_argument(
+        "--chunk-pages",
+        type=int,
+        metavar="N",
+        help=(
+            "parse in page ranges of N instead of one run per document; each range is cached, "
+            "so a rerun only re-parses missing ranges (default size: ingest.chunk_pages)"
+        ),
+    )
+    ingest_run.add_argument(
+        "--timeout",
+        type=float,
+        metavar="SECONDS",
+        help="how long one mineru-kit run gets before the document is retried in chunks",
+    )
 
     linking = commands.add_parser(
         "linking",
@@ -248,6 +342,72 @@ def build_management_parser() -> argparse.ArgumentParser:
     linking_build.add_argument(
         "--links-dir", type=Path, help="default: linking.ground_tables_dir from settings"
     )
+
+    evaluate = commands.add_parser(
+        "evaluate", help="score an answers JSONL against the gold set and print the report"
+    )
+    evaluate.add_argument("--config-dir", type=Path, help="directory holding settings.yaml (default: config)")
+    evaluate.add_argument("--answers", required=True, type=Path, help="the answers JSONL to score")
+    evaluate.add_argument(
+        "--gold-dir", type=Path, help="directory of gold subsets, one <subset>.jsonl each (default: questions/gold)"
+    )
+    evaluate.add_argument(
+        "--subset", help="comma-separated gold subsets to score (default: every *.jsonl of the gold directory)"
+    )
+    evaluate.add_argument("--kb", type=Path, help="knowledge base for the citation check (default: ingest.kb_path)")
+    evaluate.add_argument(
+        "--prices", type=Path, help="price table YAML for the cost metric (default: <config-dir>/prices.yaml)"
+    )
+    evaluate.add_argument(
+        "--model",
+        help="model whose price row bills the tokens (default: the chat model of the run metadata)",
+    )
+    evaluate.add_argument("-o", "--output", type=Path, help="write the report JSON here instead of stdout only")
+
+    compare = commands.add_parser(
+        "compare", help="score named variants side by side and print them in one table"
+    )
+    compare.add_argument("--config-dir", type=Path, help="directory holding settings.yaml (default: config)")
+    compare.add_argument(
+        "--variant",
+        action="append",
+        required=True,
+        metavar="NAME=ANSWERS_JSONL",
+        help="a variant and the answers file it produced, repeatable (at least two)",
+    )
+    compare.add_argument(
+        "--gold-dir", type=Path, help="directory of gold subsets, one <subset>.jsonl each (default: questions/gold)"
+    )
+    compare.add_argument(
+        "--subset", help="comma-separated gold subsets to score (default: every *.jsonl of the gold directory)"
+    )
+    compare.add_argument("--kb", type=Path, help="knowledge base for the citation check (default: ingest.kb_path)")
+    compare.add_argument(
+        "--prices", type=Path, help="price table YAML for the cost metric (default: <config-dir>/prices.yaml)"
+    )
+    compare.add_argument(
+        "--model",
+        help="model whose price row bills the tokens (default: each run's chat model)",
+    )
+    compare.add_argument(
+        "-o", "--output", type=Path, help="write the comparison JSON (and a .md table) here instead of stdout only"
+    )
+
+    questions = commands.add_parser(
+        "questions", help="write the gold set's questions as the input run.py takes"
+    )
+    questions.add_argument(
+        "--gold-dir", type=Path, help="directory of gold subsets, one <subset>.jsonl each (default: questions/gold)"
+    )
+    questions.add_argument(
+        "--subset", help="comma-separated gold subsets to export (default: every *.jsonl of the gold directory)"
+    )
+    questions.add_argument("--config-dir", type=Path, help="directory holding settings.yaml (default: config)")
+    questions.add_argument("-o", "--output", type=Path, help="write here instead of stdout")
+
+    profile = commands.add_parser("profile", help="print the model profile in effect")
+    profile.add_argument("--config-dir", type=Path, help="directory holding settings.yaml (default: config)")
+    profile.add_argument("--profile", help="override the active model profile in config/models.yaml")
     return parser
 
 
@@ -255,7 +415,8 @@ def manage_main(argv: list[str] | None = None) -> int:
     """Entry point for ``python -m prospectus_qa``."""
     args = build_management_parser().parse_args(argv)
     load_env_file()
-    config_dir = resolve_config_dir(args.config_dir)
+    # Every command may take --config-dir; one that does not declare it still works.
+    config_dir = resolve_config_dir(getattr(args, "config_dir", None))
     try:
         if args.command == "data":
             settings = load_settings(config_dir)
@@ -277,7 +438,17 @@ def manage_main(argv: list[str] | None = None) -> int:
             settings = load_settings(config_dir)
             if args.linking_command == "build":
                 return _linking_build(args, config_dir, settings)
-    except DATA_ERRORS as exc:
+        if args.command == "evaluate":
+            settings = load_settings(config_dir)
+            return _evaluate(args, config_dir, settings)
+        if args.command == "compare":
+            settings = load_settings(config_dir)
+            return _compare(args, config_dir, settings)
+        if args.command == "questions":
+            return _questions(args)
+        if args.command == "profile":
+            return _profile(args, config_dir)
+    except MANAGEMENT_ERRORS as exc:
         return _fail(exc)
     return 0
 
@@ -382,6 +553,8 @@ def _ingest_run(args: argparse.Namespace, config_dir: Path, settings: Settings) 
         work_dir=args.work_dir,
         report_path=args.report,
         force=args.force,
+        chunk_pages=args.chunk_pages,
+        timeout=args.timeout,
     )
     for line in report.summary_lines():
         print(line)
@@ -424,6 +597,250 @@ def _linking_build(args: argparse.Namespace, config_dir: Path, settings: Setting
     if reviewed < len(merged):
         print("the drafts are not reviewed yet: check config/entity_links.yaml by hand")
     return 0
+
+
+def parse_variants(values: list[str] | None) -> dict[str, bool | str]:
+    """``NAME=VALUE`` flags as ``build_roles`` takes them.
+
+    The two switches take on/off (true/false too); ``retrieval`` takes the
+    name of a search channel, and a channel that does not exist yet is
+    refused here, before the dataset is touched.
+    """
+    switches = {"on": True, "off": False, "true": True, "false": False}
+    variants: dict[str, bool | str] = {}
+    for value in values or []:
+        name, separator, setting = value.partition("=")
+        name, setting = name.strip(), setting.strip()
+        if not separator or not name or not setting:
+            raise ValueError(f"--variant expects NAME=VALUE, got {value!r}")
+        if name not in VARIANT_NAMES:
+            raise ValueError(f"unknown variant {name!r}; known: {', '.join(VARIANT_NAMES)}")
+        if name in BOOLEAN_VARIANTS:
+            if setting.lower() not in switches:
+                raise ValueError(f"variant {name} is a switch: use on or off, got {setting!r}")
+            variants[name] = switches[setting.lower()]
+        elif setting not in RETRIEVAL_MODES:
+            raise ValueError(
+                f"retrieval={setting} needs the vector index (task 4.11, deferred); "
+                f"available: {', '.join(RETRIEVAL_MODES)}"
+            )
+        else:
+            variants[name] = setting
+    return variants
+
+
+def _profile(args: argparse.Namespace, config_dir: Path) -> int:
+    """Print the profile in effect: --profile, then $PROSPECTUS_QA_LLM_PROFILE, then models.yaml."""
+    print(ModelsConfig.load(config_dir / MODELS_FILENAME).selected(args.profile))
+    return 0
+
+
+def _questions(args: argparse.Namespace) -> int:
+    """The gold set's questions as ``run.py`` input.
+
+    The gold files are the one source of evaluation questions: deriving the
+    input from them leaves no second copy to drift.
+    """
+    gold_dir = args.gold_dir or Path("questions/gold")
+    items, _ = _load_gold(gold_dir, _parse_subsets(args.subset))
+    lines = [
+        json.dumps({"question_id": item.question_id, "question": item.question}, ensure_ascii=False) + "\n"
+        for item in items
+    ]
+    if not args.output:
+        sys.stdout.writelines(lines)
+        return 0
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text("".join(lines), encoding="utf-8")
+    print(f"wrote {len(lines)} question(s) from {gold_dir} to {output}")
+    return 0
+
+
+def _evaluate(args: argparse.Namespace, config_dir: Path, settings: Settings) -> int:
+    """Score answers against the gold set; the report goes to stdout and --output."""
+    gold_dir = args.gold_dir or Path("questions/gold")
+    gold, files = _load_gold(gold_dir, _parse_subsets(args.subset))
+    answers_path = Path(args.answers)
+    if not answers_path.is_file():
+        raise ManifestError(f"no answers file at {answers_path}")
+    kb_path = args.kb or settings.ingest.kb_path
+    kb = _open_kb(kb_path)
+    try:
+        prices_path = args.prices or config_dir / "prices.yaml"
+        report = _score(answers_path, gold, kb, prices_path, args.model)
+        report.evaluation = _evaluation_record(files, gold, kb, kb_path, prices_path, args.model)
+        payload = json.dumps(report.as_dict(), ensure_ascii=False, indent=2, default=str)
+    finally:
+        if kb is not None:
+            kb.close()
+    print(payload)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(payload + "\n", encoding="utf-8")
+        print(f"report: {args.output}", file=sys.stderr)
+    overall = report.overall
+    print(
+        f"{overall.count} question(s) scored; "
+        f"number {overall.number_correct}/{overall.number_total}, "
+        f"list f1 {overall.list_f1}, "
+        f"citations {overall.citations_correct}/{overall.citations_total}, "
+        f"refusals {overall.refused}",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def _compare(args: argparse.Namespace, config_dir: Path, settings: Settings) -> int:
+    """Score named variants against one gold set and print them side by side."""
+    variants = _named_answers(args.variant)
+    gold_dir = args.gold_dir or Path("questions/gold")
+    gold, files = _load_gold(gold_dir, _parse_subsets(args.subset))
+    kb_path = args.kb or settings.ingest.kb_path
+    kb = _open_kb(kb_path)
+    try:
+        prices_path = args.prices or config_dir / "prices.yaml"
+        record = _evaluation_record(files, gold, kb, kb_path, prices_path, args.model)
+        reports: dict[str, Report] = {}
+        for name, answers_path in variants:
+            reports[name] = _score(answers_path, gold, kb, prices_path, args.model)
+            reports[name].evaluation = record
+        rows = compare_reports(reports)
+    finally:
+        if kb is not None:
+            kb.close()
+    table = format_comparison(rows)
+    print(table, end="")
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"evaluation": record, "variants": rows}, ensure_ascii=False, indent=2)
+        args.output.write_text(payload + "\n", encoding="utf-8")
+        markdown = args.output.with_suffix(".md")
+        markdown.write_text(table, encoding="utf-8")
+        print(f"comparison: {args.output} and {markdown}", file=sys.stderr)
+    print(f"compared {len(variants)} variant(s) against {len(gold)} gold question(s)", file=sys.stderr)
+    for name, row in rows.items():
+        if row["unmatched_gold"] or row["unmatched_answers"]:
+            print(
+                f"variant {name}: {row['unmatched_gold']} gold question(s) unanswered, "
+                f"{row['unmatched_answers']} answer(s) without gold",
+                file=sys.stderr,
+            )
+    return 0
+
+
+def _load_gold(gold_dir: Path, subsets: list[str] | None) -> tuple[list[GoldItem], list[tuple[str, Path]]]:
+    """The gold of the chosen subsets, with the ``(subset, path)`` files it came from."""
+    files = _gold_files(Path(gold_dir), subsets)
+    items: list[GoldItem] = []
+    origin: dict[str, Path] = {}
+    for name, path in files:
+        for item in load_gold(path, subset=name):
+            if item.question_id in origin:
+                raise GoldError(
+                    f"{path}: question_id {item.question_id!r} is already in {origin[item.question_id]}"
+                )
+            origin[item.question_id] = path
+            items.append(item)
+    return items, files
+
+
+def _gold_files(gold_dir: Path, subsets: list[str] | None) -> list[tuple[str, Path]]:
+    """``(subset, path)`` of the gold: the named subsets, else every ``*.jsonl`` of the directory.
+
+    A gold directory is a set of subsets, one file each named by its stem, so a
+    new subset is picked up without a code change.
+    """
+    if subsets:
+        files = [(name, gold_dir / f"{name}.jsonl") for name in subsets]
+        missing = [str(path) for _, path in files if not path.is_file()]
+        if missing:
+            raise ManifestError(f"no gold file for subset: {', '.join(missing)}")
+        return files
+    files = [(path.stem, path) for path in sorted(gold_dir.glob("*.jsonl"))]
+    if not files:
+        raise ManifestError(f"no gold files under {gold_dir}")
+    return files
+
+
+def _parse_subsets(value: str | None) -> list[str] | None:
+    """``a,b`` → ``["a", "b"]``; nothing given → None, meaning every subset."""
+    if not value or not value.strip():
+        return None
+    return [name.strip() for name in value.split(",") if name.strip()]
+
+
+def _named_answers(values: list[str]) -> list[tuple[str, Path]]:
+    """``NAME=ANSWERS_JSONL`` flags → ``(variant, answers path)``: names unique, files present."""
+    named: list[tuple[str, Path]] = []
+    for value in values:
+        name, separator, raw = value.partition("=")
+        name, path = name.strip(), Path(raw.strip())
+        if not separator or not name or not path.name:
+            raise ManifestError(f"--variant expects NAME=ANSWERS_JSONL, got {value!r}")
+        if not path.is_file():
+            raise ManifestError(f"no answers file at {path}")
+        named.append((name, path))
+    names = [name for name, _ in named]
+    duplicated = sorted({name for name in names if names.count(name) > 1})
+    if duplicated:
+        raise ManifestError(f"a variant is named twice: {', '.join(duplicated)}")
+    if len(named) < 2:
+        raise ManifestError("compare needs at least two --variant NAME=ANSWERS_JSONL")
+    return named
+
+
+def _open_kb(kb_path: Path):
+    """The knowledge base for the citation check, or None (with a note) when there is none."""
+    if not Path(kb_path).exists():
+        print(f"note: no knowledge base at {kb_path}; the citation check is skipped", file=sys.stderr)
+        return None
+    return KnowledgeBase(kb_path)
+
+
+def _score(answers_path: Path, gold: list[GoldItem], kb, prices_path: Path, model: str | None) -> Report:
+    """Score one answers file, attaching the run metadata found next to it."""
+    run = _run_metadata_of(answers_path)
+    # Without a named model the tokens are billed at the chat model the run says it used.
+    priced_model = model or (run["chat"]["model"] if run else None)
+    report = evaluate(read_answers(answers_path), gold, kb=kb, prices=prices_path, model=priced_model)
+    report.run = run
+    return report
+
+
+def _run_metadata_of(answers_path: Path) -> dict | None:
+    """The run metadata beside an answers file as a dict; absent is a note, not an error."""
+    sidecar = run_metadata_path(answers_path)
+    if not sidecar.is_file():
+        print(
+            f"note: no run metadata at {sidecar}; the report cannot say which profile, "
+            "models and code produced these answers",
+            file=sys.stderr,
+        )
+        return None
+    return load_run_metadata(sidecar).model_dump(mode="json")
+
+
+def _evaluation_record(files, gold: list[GoldItem], kb, kb_path: Path, prices_path: Path, model) -> dict:
+    """How this scoring pass was done, with each gold file's digest and reviewed share."""
+    infos = []
+    for name, path in files:
+        of_file = [item for item in gold if item.subset == name]
+        infos.append(
+            GoldFileInfo(
+                path=str(path),
+                sha256=file_digest(path),
+                items=len(of_file),
+                reviewed=sum(item.reviewed for item in of_file),
+            )
+        )
+    record = evaluation_record(
+        gold=infos,
+        knowledge_base=KnowledgeBaseInfo.of(kb_path, kb.counts()) if kb is not None else None,
+        prices_path=prices_path if Path(prices_path).is_file() else None,
+        priced_model=model,
+    )
+    return record.model_dump(mode="json")
 
 
 def ensure_from_settings(

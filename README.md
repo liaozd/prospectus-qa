@@ -6,6 +6,12 @@
 
 ## 运行环境
 
+**快速概览**
+- Python 3.12，依赖由 uv 管理（见 `pyproject.toml`）
+- 已验证平台：Mac mini (Apple M4, arm64)、Ubuntu + RTX 4060 Ti 16GB
+- 核心依赖：pydantic-ai（agent 框架）、pypdfium2（PDF 文本层）、pyyaml（配置）
+- 解析依赖：MinerU 4.3（独立环境，见 `tools/mineru/`）
+
 - Python 3.12，依赖与虚拟环境由 [uv](https://docs.astral.sh/uv/) 管理。
 - 已验证的开发机：Mac mini（Apple M4，arm64）。目标机：Ubuntu 加 RTX 4060 Ti 16GB。
 

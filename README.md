@@ -4,13 +4,43 @@
 
 项目使用 OpenSpec 进行开发管理，详见 `openspec/changes/p0-traceable-qa/`。
 
-## 快速开始
+## 快速开始：从克隆到交付命令
 
 ```bash
 uv run python run.py --input questions.jsonl --output answers.jsonl
 ```
 
-这是主命令。仓库根目录的 `questions.jsonl` 是输入（默认8道示例题），`answers.jsonl` 是输出。如需运行全部45道测试题（8道示例+37道补充），可从 标准答案集生成：`uv run python -m prospectus_qa questions -o questions.jsonl`。
+这是作业要求的交付命令。**新克隆的仓库要跑通它，需要一次性的环境与数据准备**（托管模型档位只需一个 API Key，无需 GPU）：
+
+**前提**：Python 3.12 与 [uv](https://docs.astral.sh/uv/)；可访问 PyPI、ModelScope（数据集与 MinerU 模型）与 DashScope（模型调用）；磁盘 ≥ 8 GB（数据集 2.9 G、MinerU 环境 1.3 G、解析缓存与知识库约 5 G）；全量入库约 5–7 小时（实测约 1.4–1.8 页/秒 × 3.2 万页），只需做一次，中断后重跑自动续接。
+
+```bash
+# 1) 安装两套依赖：主环境（问答/评估）+ MinerU 独立环境（入库用，因 openai
+#    版本冲突与主环境隔离，项目代码不导入 MinerU）
+make setup
+make mineru
+
+# 2) 凭据：复制模板并填入你的 DashScope API Key（.env 已被忽略，不会入库）
+cp .env.example .env    # 编辑 .env：DASHSCOPE_API_KEY=sk-...
+
+# 3) 数据集：约 2.9 GB（80 份招股书 PDF + 行情数据库），首次运行自动补齐，
+#    也可先手动执行这一步；已完整的文件直接跳过
+uv run python -m prospectus_qa data ensure
+
+# 4) 入库：解析 80 份招股书，建成本地知识库（约 5–7 小时，一次性）
+uv run python -m prospectus_qa ingest run
+#    断点续跑：重跑只处理未完成的文档；进度看 artifacts/ingest-report.json
+
+# 5) 交付命令（run.py 会先自查数据完整性，缺什么补什么，然后逐题作答）
+uv run python run.py --input questions.jsonl --output answers.jsonl
+```
+
+说明：
+
+- 根目录的 `questions.jsonl` 是交付输入，默认含 8 道自测题；要跑全部 45 道（8 自测 + 37 补充，含数据库与混合题），从 gold 集再生：`uv run python -m prospectus_qa questions -o questions.jsonl`。`answers.jsonl` 与它旁边的运行元信息 `answers.run.json` 是运行产物，已被忽略、不入库。
+- 问答默认路由 doc+sql：sql/hybrid 题会只读数据集行情库（步骤 3 已下载）；`--routing doc_only` 切换纯文档模式（不读行情库，数据库题按“未启用数据库路径”拒答）。
+- 模型走 DashScope 托管档（`config/models.yaml` 的 `active_profile`），只需 API Key；换档位用 `--profile` 或 `PROSPECTUS_QA_LLM_PROFILE`，详见下文「模型」。
+- 公司注册表与实体链接草稿已随仓库（`config/registry.yaml`、`config/entity_links.yaml`），开箱即用，重建命令见下文。
 
 ## 运行环境
 

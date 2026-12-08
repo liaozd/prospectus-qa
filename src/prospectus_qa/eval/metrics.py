@@ -1,4 +1,4 @@
-"""The metrics the assignment demands, computed over answers against gold.
+"""The metrics computed over answers against gold.
 
 Five verdicts per question, each derived from structured fields only — the
 prediction's own ``value``/``items``/``citations``, never its prose:
@@ -20,7 +20,7 @@ prediction's own ``value``/``items``/``citations``, never its prose:
   exactly that.
 
 Aggregates are grouped by subset and category, with an overall line: the
-assignment grades the classes separately because one blended accuracy hides
+report grades the classes separately because one blended accuracy hides
 exactly the refusals and lists it cares about.
 """
 
@@ -40,7 +40,7 @@ from ..text import is_verbatim, normalize_for_match
 from .gold import DATABASE_ROUTES, GoldItem
 
 NUMBER_TOLERANCE = 0.005
-"""Relative error the assignment allows on a number answer."""
+"""Relative error allowed on a number answer."""
 _MONEY_TO_YUAN = {"元": 1.0, "万元": 10_000.0, "亿元": 100_000_000.0}
 P95 = 0.95
 REFUSAL_CATEGORIES = ("refusal", "undisclosed")

@@ -1,7 +1,7 @@
 """The gold set: human-verified answers the metrics are computed against.
 
 One JSONL file per subset (``questions/gold/official.jsonl`` for the
-assignment's eight self-test questions, ``questions/gold/supplementary.jsonl``
+eight self-test questions, ``questions/gold/supplementary.jsonl``
 for the hand-labeled rest). Every line carries the question, its category and
 the standard answer — a number with its unit, a list of items (each with
 optional aliases, because a heading can be phrased slightly differently), or

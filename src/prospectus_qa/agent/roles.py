@@ -344,7 +344,7 @@ def build_single_agent(clients: ModelClients) -> Agent[SpecialistDeps, Draft]:
 
     Same five reading tools as the specialist, but it owes the pipeline a Draft
     instead of a report, so the read-then-answer handoff disappears. Kept for
-    the comparison the assignment asks for, not as the default.
+    the ablation comparison against the split roles, not as the default.
     """
     agent: Agent[SpecialistDeps, Draft] = Agent(
         clients.chat,

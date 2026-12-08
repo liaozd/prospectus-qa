@@ -24,7 +24,7 @@ SIMILARITY_THRESHOLD = 0.95
 @dataclass(frozen=True)
 class GateOutcome:
     citations: list[dict]
-    """Assignment-shaped citation objects."""
+    """Citation dicts shaped like the answer schema's citations."""
     kept: list[str]
     replaced: list[str]
     dropped: list[str]

@@ -1,6 +1,6 @@
 # prospectus-qa
 
-面向招股说明书的可溯源问答 Agent，是“Agent 工程能力考核”题 2 的实现。输入 JSONL 格式的问题，逐行输出带逐字引用的结构化答案。
+面向招股说明书的可溯源问答 Agent：输入 JSONL 格式的问题，逐行输出带逐字引用的结构化答案；在同一只读约束下接入金融数据库的 Text-to-SQL 与 doc/sql 混合路由。
 
 项目使用 OpenSpec 进行开发管理，详见 `openspec/changes/p0-traceable-qa/`。
 
@@ -10,7 +10,7 @@
 uv run python run.py --input questions.jsonl --output answers.jsonl
 ```
 
-这是作业要求的交付命令。**新克隆的仓库要跑通它，需要一次性的环境与数据准备**（托管模型档位只需一个 API Key，无需 GPU）：
+这是主命令。**新克隆的仓库要跑通它，需要一次性的环境与数据准备**（托管模型档位只需一个 API Key，无需 GPU）：
 
 **前提**：Python 3.12 与 [uv](https://docs.astral.sh/uv/)；可访问 PyPI、ModelScope（数据集与 MinerU 模型）与 DashScope（模型调用）；磁盘 ≥ 8 GB（数据集 2.9 G、MinerU 环境 1.3 G、解析缓存与知识库约 5 G）；全量入库约 5–7 小时（实测约 1.4–1.8 页/秒 × 3.2 万页），只需做一次，中断后重跑自动续接。
 
@@ -225,7 +225,7 @@ uv run python run.py --input questions/sql_smoke.jsonl --output /tmp/sql_smoke.j
 | `citation_pages` | 引用允许落在的 PDF 物理页；为空表示未核对引用页 |
 | `reviewed` | 人工是否已核对。未核对的行照常加载，报告里给出已核对的数量 |
 
-加载器对形状严格：缺字段、内容与类别不符、不是 JSON 的行，都按“文件:行号”报错；`none` 路由只用于拒答题，`check_sql` 只属于 `sql` / `hybrid` 题。现有两个子集：`official.jsonl` 是作业的 8 道示例题，`supplementary.jsonl` 是补充标注的 37 题（文档题 30：数值 12、事实 8、列表 6、未收录 2、未披露 2；数据库题 7：点查、聚合计数、双口径行业、空结果拒答、跨表计数、派生涨跌幅，以及一道 hybrid——招股书里的发行数量上限加数据库里的收盘价）。文档题的数值、条目与引用页对照 PDF 文本层核过，数据库题的标准值与核对 SQL 在只读的真实数据库上重放核过。新增一个子集就是新增一个 `*.jsonl` 文件，命令不需要改。
+加载器对形状严格：缺字段、内容与类别不符、不是 JSON 的行，都按“文件:行号”报错；`none` 路由只用于拒答题，`check_sql` 只属于 `sql` / `hybrid` 题。现有两个子集：`official.jsonl` 是 8 道自测题，`supplementary.jsonl` 是补充标注的 37 题（文档题 30：数值 12、事实 8、列表 6、未收录 2、未披露 2；数据库题 7：点查、聚合计数、双口径行业、空结果拒答、跨表计数、派生涨跌幅，以及一道 hybrid——招股书里的发行数量上限加数据库里的收盘价）。文档题的数值、条目与引用页对照 PDF 文本层核过，数据库题的标准值与核对 SQL 在只读的真实数据库上重放核过。新增一个子集就是新增一个 `*.jsonl` 文件，命令不需要改。
 
 ### 指标
 

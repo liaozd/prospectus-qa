@@ -1,4 +1,4 @@
-"""The output contract: the assignment's JSON schema, discipline gates, JSONL."""
+"""The output contract: the answer JSON schema, discipline gates, JSONL."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def make_answer(**overrides) -> Answer:
         "question_id": "q1",
         "answer": "本次公开发行股数为 16,844,092 股，占发行后总股本的 25.00%。",
         "answer_type": "number",
-        # The assignment's unit vocabulary has 股 but no 万股, so the value is
+        # The schema's unit vocabulary has 股 but no 万股, so the value is
         # stated in 股 even when the prospectus prints 万股.
         "value": AnswerValue(number=16844092.0, unit="股"),
         "citations": [Citation(doc_id="f587", pdf_page=3, printed_page="1-1-2", quote="发行股数 1,684.4092 万股")],
@@ -34,7 +34,7 @@ def make_answer(**overrides) -> Answer:
     return Answer(**fields)
 
 
-def test_the_assignment_example_shape_round_trips() -> None:
+def test_the_answer_example_shape_round_trips() -> None:
     answer = make_answer()
 
     assert answer.model_dump() == {

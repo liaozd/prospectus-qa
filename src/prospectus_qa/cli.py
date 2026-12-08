@@ -1,6 +1,6 @@
 """Command-line interfaces.
 
-``run.py`` is the entry point required by the assignment::
+``run.py`` is the QA entry point::
 
     python run.py --input questions.jsonl --output answers.jsonl
 
@@ -87,7 +87,7 @@ a broken gold line, a broken answers line, a broken run metadata file."""
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the parser for the assignment entry point."""
+    """Build the parser for the QA entry point."""
     parser = argparse.ArgumentParser(
         prog="run.py",
         description=(

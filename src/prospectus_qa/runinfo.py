@@ -1,6 +1,6 @@
 """Run metadata: the record of what produced an answers file.
 
-The assignment's numbers have to be reproducible with one command, so every
+The reported numbers have to be reproducible with one command, so every
 ``run.py`` run writes the four things a reproduction has to match next to its
 answers — the model profile, the models, the configuration and the code
 version — as ``answers.run.json``, and the evaluation report carries that

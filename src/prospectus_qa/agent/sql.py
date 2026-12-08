@@ -1,8 +1,8 @@
 """Read-only SQL access to the dataset database, safe by construction.
 
 Three independent layers stand between a model-written query and the source
-file, because the assignment demands a read-only Text-to-SQL and the source is
-never to be modified:
+file: a model-written query must never reach the source as a write, and the
+dataset is treated as immutable input.
 
 1. The connection: opened ``mode=ro``, self-set ``PRAGMA query_only`` and a
    connection-level authorizer that allows only SELECT/READ/FUNCTION and only

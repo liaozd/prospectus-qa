@@ -1,6 +1,6 @@
-"""The output contract of the assignment, and the JSONL harness around it.
+"""The answer output contract, and the JSONL harness around it.
 
-The schema is the one the assignment prints; ``extra="forbid"`` keeps the output
+The schema is fixed; ``extra="forbid"`` keeps the output
 honest — a field we add without removing shows up as a validation error instead
 of silently leaving the required shape. On top of the shape, the discipline
 gates check what the schema alone cannot: a number answer carries a number, a
@@ -58,7 +58,7 @@ class Answer(BaseModel):
 
 
 class AnswerError(ValueError):
-    """An answer violates the output discipline the assignment grades."""
+    """An answer violates the output discipline required of every answer."""
 
 
 def check_discipline(answer: Answer) -> None:

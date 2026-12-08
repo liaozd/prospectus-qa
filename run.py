@@ -1,4 +1,4 @@
-"""Assignment entry point.
+"""QA entry point.
 
 Run as::
 
